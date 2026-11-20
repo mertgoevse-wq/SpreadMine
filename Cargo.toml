@@ -21,7 +21,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Cryptography
 sha2 = "0.10"
 ripemd = "0.1"
-bitcoin = { version = "0.32", features = ["serde", "secp256k1"] }
+bitcoin = { version = "0.32", features = ["serde"] }
 secp256k1 = { version = "0.28", features = ["global-context", "rand"] }
 
 # Networking
