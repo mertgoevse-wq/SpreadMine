@@ -1,0 +1,22 @@
+[package]
+name = "spreadmine-optimization"
+version = "0.1.0"
+edition = "2021"
+description = "Adaptive performance optimization: CPU topology, P/E-core scheduling, thermal management"
+license = "MIT"
+repository = "https://github.com/mertgoevse-wq/SpreadMine"
+categories = ["performance", "optimization", "bitcoin", "mining"]
+keywords = ["cpu-topology", "p-core", "e-core", "alder-lake", "scheduling", "thermal"]
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+raw-cpuid = { version = "11", optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[features]
+default = ["std"]
+std = []
+cpu-topology = ["raw-cpuid"]

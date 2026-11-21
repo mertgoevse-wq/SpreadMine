@@ -1,0 +1,23 @@
+[package]
+name = "spreadmine-common"
+version = "0.1.0"
+edition = "2021"
+description = "Common types and utilities for SpreadMine"
+license = "MIT"
+repository = "https://github.com/mertgoevse-wq/SpreadMine"
+categories = ["bitcoin", "mining", "utilities"]
+keywords = ["bitcoin", "mining", "common", "types"]
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+bitcoin = { workspace = true }
+hex = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[features]
+default = ["std"]
+std = []

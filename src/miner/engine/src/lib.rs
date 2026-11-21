@@ -15,23 +15,18 @@
 #[cfg(feature = "std")]
 extern crate std;
 
-pub mod sha256d;
 pub mod cpu_features;
 pub mod midstate;
+pub mod sha256d;
 pub mod target;
 
 #[cfg(feature = "std")]
-pub use sha256d::{
-    sha256d,
-    sha256d_verify_genesis,
-    MiningEngine,
-    WorkUnit,
-    HashResult,
-    scan_nonces_scalar,
-};
-#[cfg(feature = "std")]
 pub use cpu_features::{CpuFeatures, ImplementationTier};
 #[cfg(feature = "std")]
-pub use midstate::{Midstate, compute_midstate};
+pub use midstate::{compute_midstate, Midstate};
+#[cfg(feature = "std")]
+pub use sha256d::{
+    scan_nonces_scalar, sha256d, sha256d_verify_genesis, HashResult, MiningEngine, WorkUnit,
+};
 #[cfg(feature = "std")]
 pub use target::Target;

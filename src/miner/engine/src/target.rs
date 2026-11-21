@@ -9,7 +9,6 @@
 //! - Full 256-bit target representation
 //! - Hash comparison with proper endianness handling
 
-
 /// Compact target representation (nbits) as found in block headers
 ///
 /// Format: 1 byte exponent + 3 bytes mantissa (big-endian)
@@ -152,10 +151,9 @@ impl Target {
         // = 0x00000000ffff0000000000000000000000000000000000000000000000000000
         Self {
             bytes: [
-                0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00,
             ],
         }
     }
@@ -217,12 +215,12 @@ impl Target {
     pub fn to_f64(&self) -> f64 {
         // Use first 8 bytes for approximation
         let mut result = 0.0;
-        for i in 0..8 {
-            result = result * 256.0 + self.bytes[i] as f64;
+        for &byte in self.bytes.iter().take(8) {
+            result = result * 256.0 + byte as f64;
         }
         // Scale by remaining bytes
-        for i in 8..32 {
-            result = result * 256.0 + self.bytes[i] as f64;
+        for &byte in self.bytes.iter().skip(8) {
+            result = result * 256.0 + byte as f64;
         }
         result
     }
@@ -308,7 +306,9 @@ mod tests {
 
         // Genesis block hash should meet this target
         // Genesis hash: 000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f
-        let genesis_hash = hex::decode("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f").unwrap();
+        let genesis_hash =
+            hex::decode("000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f")
+                .unwrap();
         let mut hash_bytes = [0u8; 32];
         hash_bytes.copy_from_slice(&genesis_hash);
 

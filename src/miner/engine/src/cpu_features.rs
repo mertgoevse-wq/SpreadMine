@@ -78,9 +78,9 @@ impl CpuFeatures {
             features.aes_ni = feature_info.has_aesni();
 
             // Family/Model/Stepping
-            features.family = feature_info.family_id() as u8;
-            features.model = feature_info.model_id() as u8;
-            features.stepping = feature_info.stepping_id() as u8;
+            features.family = feature_info.family_id();
+            features.model = feature_info.model_id();
+            features.stepping = feature_info.stepping_id();
         }
 
         // Extended feature detection (CPUID leaf 7, subleaf 0)
@@ -125,13 +125,20 @@ impl CpuFeatures {
     /// Print a human-readable summary
     #[cfg(feature = "std")]
     pub fn print_summary(&self) {
-        let vendor_str = std::str::from_utf8(&self.vendor).unwrap_or("Unknown").trim_end_matches('\0');
-        let brand_str = std::str::from_utf8(&self.brand).unwrap_or("Unknown").trim_end_matches('\0');
+        let vendor_str = std::str::from_utf8(&self.vendor)
+            .unwrap_or("Unknown")
+            .trim_end_matches('\0');
+        let brand_str = std::str::from_utf8(&self.brand)
+            .unwrap_or("Unknown")
+            .trim_end_matches('\0');
 
         println!("CPU Features:");
         println!("  Vendor: {}", vendor_str);
         println!("  Brand:  {}", brand_str);
-        println!("  Family: {}, Model: {}, Stepping: {}", self.family, self.model, self.stepping);
+        println!(
+            "  Family: {}, Model: {}, Stepping: {}",
+            self.family, self.model, self.stepping
+        );
         println!("  SHA-NI:  {}", if self.sha_ni { "YES" } else { "NO" });
         println!("  AVX2:    {}", if self.avx2 { "YES" } else { "NO" });
         println!("  SSE4.1:  {}", if self.sse41 { "YES" } else { "NO" });
@@ -142,7 +149,7 @@ impl CpuFeatures {
 }
 
 /// Implementation tier for mining engine
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ImplementationTier {
     /// Intel SHA-NI (fastest - hardware SHA instructions)
     ShaNi,
@@ -151,13 +158,8 @@ pub enum ImplementationTier {
     /// SSE4.1 vectorized (moderate)
     Sse41,
     /// Scalar fallback (slowest)
+    #[default]
     Scalar,
-}
-
-impl Default for ImplementationTier {
-    fn default() -> Self {
-        ImplementationTier::Scalar
-    }
 }
 
 #[cfg(test)]

@@ -65,8 +65,8 @@ impl Default for Midstate {
         // SHA-256 initial hash values (IV)
         Self {
             state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
             ],
         }
     }
@@ -137,32 +137,17 @@ impl HeaderTail {
 
     /// Get current nonce
     pub fn nonce(&self) -> u32 {
-        u32::from_le_bytes([
-            self.bytes[8],
-            self.bytes[9],
-            self.bytes[10],
-            self.bytes[11],
-        ])
+        u32::from_le_bytes([self.bytes[8], self.bytes[9], self.bytes[10], self.bytes[11]])
     }
 
     /// Get ntime
     pub fn ntime(&self) -> u32 {
-        u32::from_le_bytes([
-            self.bytes[0],
-            self.bytes[1],
-            self.bytes[2],
-            self.bytes[3],
-        ])
+        u32::from_le_bytes([self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3]])
     }
 
     /// Get nbits
     pub fn nbits(&self) -> u32 {
-        u32::from_le_bytes([
-            self.bytes[4],
-            self.bytes[5],
-            self.bytes[6],
-            self.bytes[7],
-        ])
+        u32::from_le_bytes([self.bytes[4], self.bytes[5], self.bytes[6], self.bytes[7]])
     }
 }
 

@@ -17,7 +17,7 @@ raw-cpuid = { version = "11", optional = true }
 proptest = { workspace = true }
 criterion = { workspace = true }
 hex = "0.4"
-bitcoin = { workspace = true, default-features = false }
+bitcoin = { workspace = true, features = ["serde", "rand"] }
 
 [features]
 default = ["std", "sha-ni"]

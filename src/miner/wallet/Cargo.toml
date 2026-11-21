@@ -1,0 +1,25 @@
+[package]
+name = "spreadmine-wallet"
+version = "0.1.0"
+edition = "2021"
+description = "HD wallet management (BIP-32/39/44/84) for Bitcoin mining"
+license = "MIT"
+repository = "https://github.com/mertgoevse-wq/SpreadMine"
+categories = ["bitcoin", "cryptography", "wallet"]
+keywords = ["bip32", "bip39", "bip44", "bip84", "hd-wallet", "bitcoin"]
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+bitcoin = { workspace = true, features = ["rand"] }
+secp256k1 = { workspace = true }
+rand = { workspace = true }
+bip39 = { version = "3.0", features = ["rand"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+hex = { workspace = true }
+
+[features]
+default = ["std"]
+std = []

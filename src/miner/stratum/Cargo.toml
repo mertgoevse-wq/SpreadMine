@@ -1,0 +1,31 @@
+[package]
+name = "spreadmine-stratum"
+version = "0.1.0"
+edition = "2021"
+description = "Stratum V1/V2 mining protocol implementation"
+license = "MIT"
+repository = "https://github.com/mertgoevse-wq/SpreadMine"
+categories = ["bitcoin", "mining", "networking"]
+keywords = ["stratum", "bitcoin", "mining", "protocol"]
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tokio-rustls = { workspace = true, optional = true }
+bitcoin = { workspace = true }
+async-trait = { workspace = true }
+rand = { workspace = true }
+webpki-roots = { version = "0.25", optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[features]
+default = ["std", "v1"]
+std = []
+v1 = []
+v2 = []
+tls = ["tokio-rustls", "webpki-roots"]
