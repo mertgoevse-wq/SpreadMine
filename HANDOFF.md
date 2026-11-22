@@ -157,7 +157,14 @@ den entfernten Miner nicht ungefragt erneut installiert. Die vorhandene
 Kalibrierung steht in `logs/xmrig-runtime.json`; erhalten und prüfen.
 Beide Boards liefern weiter ca.260–262kH/s, gemeldete Shares weiterhin0.
 
-Letzte Kontingentabfrage:11% im5h-Fenster verbleibend. Bei≤9% Abschluss sichern.
+Abschluss:9% im5h-Fenster verbleibend (usedPercent91). Nutzergrenze erreicht;
+Agent stellt die Arbeit ein. Keine weitere Implementierung oder Neuinstallation.
+Finale Release-Build-Prozesse waren beim Abschluss noch aktiv (Tool-Sessions94084
+und58051; erster Build aktiv, zweiter dahinter wartend). Der letzte Release-Build
+wird ausdrücklich NICHT als erfolgreich abgeschlossen behauptet. Nicht blind
+erneut bauen; zuerst laufende cargo/rustc-Prozesse und Ausgabedateizeit prüfen.
+Code, Tests, Diagnose und dokumentierter Zwischenstand sind gepusht; Draft-PR#1
+bleibt offen. Der laufende ältere Dienst und die eigenständigen Boards bleiben an.
 Es sind noch keine Einnahmen nachgewiesen. Installation/Schutzsoftware und
 CPU-Neustart zuerst klären, bevor irgendein Gewinnversprechen gemacht wird.
 
