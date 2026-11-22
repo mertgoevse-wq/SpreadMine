@@ -141,6 +141,26 @@ gewünschten Weiterbetrieb anschließend wieder aktivieren. Dienst sauber per
 Ctrl+C beenden, wenn dessen Konsole verfügbar ist. Keine fremden Miner beenden.
 Bei laufendem Service nicht nochmals Startskript öffnen (Port/USB-Kollisionen).
 
+### Letzter gesicherter Stand ca.20:27 MEZ
+
+Zusatzcommit `573f3c6` ist ebenfalls gepusht (native Windows-Roots,
+CPU-Priorität1, Diagnosebeispiel und diese Übergabe). Arbeitsbranch und Draft-PR
+oben bleiben maßgeblich. Der neueste Release-Build ist noch nicht fertig;
+der laufende Dienst ist weiterhin der ältere umbenannte Build.
+
+**Aktueller Blocker:** Nach `ALGO PERFORMANCE CALIBRATION COMPLETE` um20:25:17
+beendete sich XMRig und `tools/xmrig/xmrig.exe` ist nicht mehr vorhanden.
+Der Supervisor meldet daher Startfehler; kein CPU-Miner läuft mehr.
+Ein Virenschutz-Eingriff wird geprüft, ist aber ohne Ereignisnachweis keine
+gesicherte Ursache. Keine AV-Ausnahmen oder Abschaltungen vorgenommen und
+den entfernten Miner nicht ungefragt erneut installiert. Die vorhandene
+Kalibrierung steht in `logs/xmrig-runtime.json`; erhalten und prüfen.
+Beide Boards liefern weiter ca.260–262kH/s, gemeldete Shares weiterhin0.
+
+Letzte Kontingentabfrage:11% im5h-Fenster verbleibend. Bei≤9% Abschluss sichern.
+Es sind noch keine Einnahmen nachgewiesen. Installation/Schutzsoftware und
+CPU-Neustart zuerst klären, bevor irgendein Gewinnversprechen gemacht wird.
+
 Anschließend API-Pool-Bericht, tatsächlich angenommene CPU-Shares und Cache-
 Wiederverwendung nach abgeschlossener Kalibrierung prüfen. Bis dahin bleibt
 der PR Entwurf. Auf keinen Fall regelmäßige Board-Erträge oder Auszahlungen
