@@ -482,7 +482,7 @@ impl AutonomyManager {
             "http":{"enabled":true,"host":"127.0.0.1","port":self.config.api_port,
                 "access-token":self.token,"restricted":true},
             "autosave":true,"background":false,"donate-level":1,
-            "cpu":{"enabled":true,"huge-pages":true,"yield":true,"priority":0,
+            "cpu":{"enabled":true,"huge-pages":true,"yield":true,"priority":1,
                 "max-threads-hint":self.config.max_cpu_percent},
             "randomx":{"mode":"auto","rdmsr":false,"wrmsr":false},
             "opencl":false,"cuda":false,"pause-on-battery":true,

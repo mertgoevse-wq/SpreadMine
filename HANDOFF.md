@@ -107,7 +107,41 @@ Kalibrierung bis zu echten Pool-Shares beobachten; Pool-Bericht verifizieren;
 mobile Ansicht prüfen; Commit/Push und klare verbleibende Grenzen melden.
 Keine ständigen Builds oder parallel redundanten Tests; Codeänderungen bündeln.
 
-## Abschließender Laufstatus
+## Laufstatus / Zwischenstand 22.11.2026, ca.20:24 MEZ
 
-Noch in Bearbeitung. Vor Übergabe diesen Abschnitt mit Commit, Branch,
-laufenden Prozessen, aktueller Evidenz und offenen Fehlern aktualisieren.
+- Code inklusive Cockpit, Supervisor und Regressionen auf GitHub:
+  Featurecommit `99e272c`, Historien-Merge `62d636e`, Draft-PR
+  https://github.com/mertgoevse-wq/SpreadMine/pull/1 .
+- Vollständiger Workspace-Testlauf:159 Tests erfolgreich. Nach der letzten
+  Prioritätskorrektur zusätzlich16 CLI-Library-Tests erfolgreich. Clippy über
+  alle Targets mit `-D warnings` erfolgreich. Desktop und390px-Mobile ohne
+  JavaScriptfehler; Mobile ohne horizontalen Überlauf.
+- Dauerhafter Dienst: PID32368. Eigenes laufendes Image wurde in
+  `target/release/spreadmine-running-62d636e.exe` umbenannt, damit ein neuer
+  Release-Build die normale Ausgabedatei schreiben kann. Der Prozess läuft weiter.
+- Beaufsichtigter XMRig: zuletzt PID27900, noch Erstkalibrierung,0 bestätigte Shares.
+  Beide Boards weiter verbunden. Die CPU-Aufnahme ist noch kein Verdienstbeleg.
+- Fehler der Pool-Abfrage diagnostiziert: Rustls mit gebündelten Roots meldete
+  UnknownIssuer. Abhängigkeit auf `rustls-tls-native-roots` umgestellt; separater
+  Diagnoselauf `cargo run -p spreadmine-cli --example pool_status -- PUBLIC_XMR_ADDRESS`
+  lieferte erfolgreich amtDue0,amtPaid0,txnCount0. TLS-Prüfung bleibt aktiv.
+- CPU-Prozess war unter Windows Idle stark ausgebremst. Eigenen XMRig temporär auf
+  BelowNormal angehoben; künftige Starts verwenden `cpu.priority=1` statt0.
+- Letzter Release-Build mit diesen beiden Korrekturen läuft noch. Nicht mehrere
+  zusätzliche Builds starten. Laufenden Dienst erst ersetzen, wenn der neue Build
+  vollständig fertig ist. `Get-Process cargo,rustc` und Dateizeit prüfen.
+- Laufender Dienst hat noch den alten HTTP-Client. Automatische Pool-Berichte
+  werden erst nach Wechsel auf den neuen Build funktionieren. Ein erster
+  nativer-Roots-Diagnoseabruf hatte Timeout, Wiederholung war erfolgreich.
+
+Nächster Schritt: neuen Release sicher starten. Vor einem erzwungenen Beenden
+des eigenen Dienstes zuerst dessen CPU über `/api/autonomy/stop` anhalten, damit
+kein verwaister Miner übrig bleibt. Stop persistiert enabled=false; für den
+gewünschten Weiterbetrieb anschließend wieder aktivieren. Dienst sauber per
+Ctrl+C beenden, wenn dessen Konsole verfügbar ist. Keine fremden Miner beenden.
+Bei laufendem Service nicht nochmals Startskript öffnen (Port/USB-Kollisionen).
+
+Anschließend API-Pool-Bericht, tatsächlich angenommene CPU-Shares und Cache-
+Wiederverwendung nach abgeschlossener Kalibrierung prüfen. Bis dahin bleibt
+der PR Entwurf. Auf keinen Fall regelmäßige Board-Erträge oder Auszahlungen
+behaupten. Lokale Konfiguration und Logs bleiben unveröffentlicht.
