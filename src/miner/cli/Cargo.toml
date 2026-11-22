@@ -1,0 +1,29 @@
+[package]
+name = "spreadmine-cli"
+version = "0.1.0"
+edition = "2021"
+description = "SpreadMine Bitcoin Mining CLI & Live Terminal Dashboard"
+license = "MIT"
+repository = "https://github.com/mertgoevse-wq/SpreadMine"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "spreadmine"
+path = "src/main.rs"
+
+[dependencies]
+spreadmine-engine = { path = "../engine" }
+spreadmine-stratum = { path = "../stratum" }
+spreadmine-optimization = { path = "../optimization" }
+tokio = { workspace = true }
+bitcoin = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rand = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

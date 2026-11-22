@@ -89,9 +89,11 @@ mod tests {
 
     #[test]
     fn test_mining_stats() {
-        let mut stats = MiningStats::default();
-        stats.hashes_total = 1_000_000;
-        stats.start_time = 0; // Will use current time
+        let stats = MiningStats {
+            hashes_total: 1_000_000,
+            start_time: 0,
+            ..Default::default()
+        };
                               // Just test it doesn't panic
         let _ = stats.hashrate();
     }

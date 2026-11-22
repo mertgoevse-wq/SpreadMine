@@ -8,12 +8,13 @@ use crate::protocol::{
 };
 use anyhow::Result;
 use serde::{de::DeserializeOwned, Serialize};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tokio::time::{sleep, timeout};
 #[cfg(feature = "tls")]
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -29,7 +30,7 @@ use tracing::{debug, error, info, warn};
 enum StratumStream {
     Plain(TcpStream),
     #[cfg(feature = "tls")]
-    Tls(tokio_rustls::client::TlsStream<TcpStream>),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
 impl AsyncRead for StratumStream {
@@ -41,7 +42,7 @@ impl AsyncRead for StratumStream {
         match &mut *self {
             StratumStream::Plain(s) => AsyncRead::poll_read(std::pin::Pin::new(s), cx, buf),
             #[cfg(feature = "tls")]
-            StratumStream::Tls(s) => AsyncRead::poll_read(std::pin::Pin::new(s), cx, buf),
+            StratumStream::Tls(s) => AsyncRead::poll_read(std::pin::Pin::new(s.as_mut()), cx, buf),
         }
     }
 }
@@ -55,7 +56,7 @@ impl AsyncWrite for StratumStream {
         match &mut *self {
             StratumStream::Plain(s) => AsyncWrite::poll_write(std::pin::Pin::new(s), cx, buf),
             #[cfg(feature = "tls")]
-            StratumStream::Tls(s) => AsyncWrite::poll_write(std::pin::Pin::new(s), cx, buf),
+            StratumStream::Tls(s) => AsyncWrite::poll_write(std::pin::Pin::new(s.as_mut()), cx, buf),
         }
     }
 
@@ -66,7 +67,7 @@ impl AsyncWrite for StratumStream {
         match &mut *self {
             StratumStream::Plain(s) => AsyncWrite::poll_flush(std::pin::Pin::new(s), cx),
             #[cfg(feature = "tls")]
-            StratumStream::Tls(s) => AsyncWrite::poll_flush(std::pin::Pin::new(s), cx),
+            StratumStream::Tls(s) => AsyncWrite::poll_flush(std::pin::Pin::new(s.as_mut()), cx),
         }
     }
 
@@ -77,7 +78,7 @@ impl AsyncWrite for StratumStream {
         match &mut *self {
             StratumStream::Plain(s) => AsyncWrite::poll_shutdown(std::pin::Pin::new(s), cx),
             #[cfg(feature = "tls")]
-            StratumStream::Tls(s) => AsyncWrite::poll_shutdown(std::pin::Pin::new(s), cx),
+            StratumStream::Tls(s) => AsyncWrite::poll_shutdown(std::pin::Pin::new(s.as_mut()), cx),
         }
     }
 }
@@ -151,15 +152,17 @@ pub enum StratumEvent {
 }
 
 /// Stratum V1 client
+#[derive(Clone)]
 pub struct StratumClient {
     config: StratumClientConfig,
     event_tx: mpsc::UnboundedSender<StratumEvent>,
-    stream: Arc<Mutex<Option<StratumStream>>>,
+    writer_tx: Arc<Mutex<Option<mpsc::UnboundedSender<String>>>>,
+    pending_requests: Arc<Mutex<HashMap<u64, oneshot::Sender<serde_json::Value>>>>,
     subscription_id: Arc<Mutex<Option<u64>>>,
     extranonce1: Arc<Mutex<Option<String>>>,
     extranonce2_size: Arc<Mutex<Option<u32>>>,
     current_job: Arc<Mutex<Option<MiningNotify>>>,
-    request_id: AtomicU64,
+    request_id: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     reconnect_attempts: Arc<Mutex<u32>>,
@@ -172,12 +175,13 @@ impl StratumClient {
         let client = StratumClient {
             config,
             event_tx,
-            stream: Arc::new(Mutex::new(None)),
+            writer_tx: Arc::new(Mutex::new(None)),
+            pending_requests: Arc::new(Mutex::new(HashMap::new())),
             subscription_id: Arc::new(Mutex::new(None)),
             extranonce1: Arc::new(Mutex::new(None)),
             extranonce2_size: Arc::new(Mutex::new(None)),
             current_job: Arc::new(Mutex::new(None)),
-            request_id: AtomicU64::new(1),
+            request_id: Arc::new(AtomicU64::new(1)),
             running: Arc::new(AtomicBool::new(false)),
             shutdown_notify: Arc::new(Notify::new()),
             reconnect_attempts: Arc::new(Mutex::new(0)),
@@ -196,10 +200,8 @@ impl StratumClient {
         self.running.store(false, Ordering::Relaxed);
         self.shutdown_notify.notify_waiters();
 
-        let mut stream = self.stream.lock().await;
-        if let Some(mut s) = stream.take() {
-            let _ = s.shutdown().await;
-        }
+        *self.writer_tx.lock().await = None;
+        self.pending_requests.lock().await.clear();
     }
 
     /// Submit a share
@@ -214,10 +216,10 @@ impl StratumClient {
 
         let submit = MiningSubmit {
             worker: self.config.worker.clone(),
-            job_id,
+            job_id: job_id.clone(),
             extranonce2,
             ntime,
-            nonce,
+            nonce: nonce.clone(),
         };
 
         let response: StratumResponse<bool> = self
@@ -225,19 +227,40 @@ impl StratumClient {
             .await?;
 
         if let Some(err) = response.error {
+            self.emit_event(StratumEvent::ShareRejected {
+                job_id,
+                nonce,
+                reason: err.message.clone(),
+            });
             return Err(anyhow::anyhow!("Share rejected: {}", err.message));
         }
         if let Some(result) = response.result {
             if !result {
+                self.emit_event(StratumEvent::ShareRejected {
+                    job_id,
+                    nonce,
+                    reason: "Share rejected by pool".to_string(),
+                });
                 return Err(anyhow::anyhow!("Share rejected by pool"));
             }
         }
+        self.emit_event(StratumEvent::ShareAccepted { job_id, nonce });
         Ok(())
     }
 
     /// Get current mining job
     pub async fn get_current_job(&self) -> Option<MiningNotify> {
         self.current_job.lock().await.clone()
+    }
+
+    /// Get assigned extranonce1
+    pub async fn extranonce1(&self) -> Option<String> {
+        self.extranonce1.lock().await.clone()
+    }
+
+    /// Get extranonce2 size
+    pub async fn extranonce2_size(&self) -> Option<u32> {
+        *self.extranonce2_size.lock().await
     }
 
     /// Main connection loop with exponential backoff reconnection
@@ -249,22 +272,23 @@ impl StratumClient {
                 break;
             }
 
-            match self.connect().await {
+            match self.connect_and_run().await {
                 Ok(_) => {
-                    info!("Successfully connected to pool");
+                    info!("Stratum session ended normally");
                     delay = self.config.reconnect_base_delay_ms;
                     *self.reconnect_attempts.lock().await = 0;
-
-                    // Handle messages until disconnected
-                    if let Err(e) = self.handle_messages().await {
-                        warn!("Connection lost: {}", e);
-                        self.emit_event(StratumEvent::Disconnected(e.to_string()));
-                    }
                 }
                 Err(e) => {
-                    error!("Connection failed: {}", e);
+                    warn!("Connection lost or failed: {}", e);
                     self.emit_event(StratumEvent::Disconnected(e.to_string()));
                 }
+            }
+
+            *self.writer_tx.lock().await = None;
+            self.pending_requests.lock().await.clear();
+
+            if !self.running.load(Ordering::Relaxed) {
+                break;
             }
 
             // Check reconnection limits
@@ -297,8 +321,8 @@ impl StratumClient {
         Ok(())
     }
 
-    /// Establish connection to pool
-    async fn connect(&self) -> Result<()> {
+    /// Establish connection, start duplex processing, and handle session lifecycle
+    async fn connect_and_run(&self) -> Result<()> {
         let addr = format!("{}:{}", self.config.host, self.config.port);
         info!("Connecting to {}...", addr);
 
@@ -308,16 +332,132 @@ impl StratumClient {
             self.connect_plain(&addr).await?
         };
 
-        // Store the stream for later use
-        *self.stream.lock().await = Some(stream);
+        let (reader, mut writer) = tokio::io::split(stream);
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        *self.writer_tx.lock().await = Some(tx);
 
-        // Send mining.subscribe
-        self.subscribe().await?;
+        let shutdown_notify = self.shutdown_notify.clone();
+        let writer_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    msg = rx.recv() => {
+                        match msg {
+                            Some(m) => {
+                                if writer.write_all(m.as_bytes()).await.is_err() { break; }
+                                if writer.write_all(b"\n").await.is_err() { break; }
+                                if writer.flush().await.is_err() { break; }
+                            }
+                            None => break,
+                        }
+                    }
+                    _ = shutdown_notify.notified() => break,
+                }
+            }
+        });
 
-        // Send mining.authorize
-        self.authorize().await?;
+        let pending_requests = self.pending_requests.clone();
+        let event_tx = self.event_tx.clone();
+        let current_job = self.current_job.clone();
+        let running = self.running.clone();
+        let shutdown_notify_reader = self.shutdown_notify.clone();
+        let read_timeout = self.config.read_timeout_secs;
+
+        let reader_task = tokio::spawn(async move {
+            let mut buf_reader = BufReader::new(reader);
+            let mut line = String::new();
+
+            loop {
+                if !running.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                line.clear();
+                let read_fut = buf_reader.read_line(&mut line);
+                let n = tokio::select! {
+                    res = timeout(Duration::from_secs(read_timeout), read_fut) => {
+                        match res {
+                            Ok(Ok(bytes)) => bytes,
+                            Ok(Err(e)) => {
+                                warn!("Read error: {}", e);
+                                break;
+                            }
+                            Err(_) => {
+                                warn!("Read timeout");
+                                break;
+                            }
+                        }
+                    }
+                    _ = shutdown_notify_reader.notified() => break,
+                };
+
+                if n == 0 {
+                    info!("Connection closed by peer");
+                    break;
+                }
+
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if value.get("id").is_none() || value.get("id").is_some_and(|id| id.is_null()) {
+                        if let Some(method) = value.get("method").and_then(|m| m.as_str()) {
+                            match method {
+                                "mining.notify" => {
+                                    if let Some(params) = value.get("params") {
+                                        if let Ok(notify) = serde_json::from_value::<MiningNotify>(params.clone()) {
+                                            info!("New job: {}", notify.job_id);
+                                            *current_job.lock().await = Some(notify.clone());
+                                            let _ = event_tx.send(StratumEvent::NewJob(notify));
+                                        }
+                                    }
+                                }
+                                "mining.set_difficulty" => {
+                                    if let Some(params) = value.get("params") {
+                                        if let Some(diff) = params.as_array().and_then(|a| a.first()) {
+                                            if let Some(diff_str) = diff.as_str() {
+                                                info!("Difficulty set to: {}", diff_str);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    debug!("Unknown notification: {}", method);
+                                }
+                            }
+                        }
+                    } else if let Some(id_num) = value.get("id").and_then(|id| id.as_u64()) {
+                        let mut map = pending_requests.lock().await;
+                        if let Some(tx) = map.remove(&id_num) {
+                            let _ = tx.send(value);
+                        }
+                    }
+                }
+            }
+        });
+
+        // Perform Stratum handshake
+        let sub_res = self.subscribe().await;
+        if let Err(e) = sub_res {
+            writer_task.abort();
+            reader_task.abort();
+            return Err(e);
+        }
+
+        let auth_res = self.authorize().await;
+        if let Err(e) = auth_res {
+            writer_task.abort();
+            reader_task.abort();
+            return Err(e);
+        }
 
         self.emit_event(StratumEvent::Connected);
+
+        // Wait for reader task to finish or encounter disconnect
+        let _ = reader_task.await;
+        writer_task.abort();
+
         Ok(())
     }
 
@@ -332,8 +472,7 @@ impl StratumClient {
     #[cfg(feature = "tls")]
     async fn connect_tls(&self, addr: &str) -> Result<StratumStream> {
         let mut root_store = RootCertStore::empty();
-        // webpki-roots 0.25: TLS_SERVER_ROOTS is a slice &[TrustAnchor], extend from iterator
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter());
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
         let config = ClientConfig::builder()
             .with_root_certificates(root_store)
@@ -344,7 +483,7 @@ impl StratumClient {
         let socket = TcpStream::connect(addr).await?;
         socket.set_nodelay(true)?;
         let tls_stream = connector.connect(domain.try_into()?, socket).await?;
-        Ok(StratumStream::Tls(tls_stream))
+        Ok(StratumStream::Tls(Box::new(tls_stream)))
     }
 
     /// Connect via TLS (stub when tls feature disabled)
@@ -418,10 +557,11 @@ impl StratumClient {
         params: &T,
         id: u64,
     ) -> Result<StratumResponse<R>> {
-        let mut stream = self.stream.lock().await;
-        let stream = stream
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Not connected"))?;
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self.pending_requests.lock().await;
+            map.insert(id, tx);
+        }
 
         let request = serde_json::json!({
             "id": id,
@@ -431,111 +571,34 @@ impl StratumClient {
 
         let request_str = serde_json::to_string(&request)?;
         debug!("Sending: {}", request_str);
-        stream.write_all(request_str.as_bytes()).await?;
-        stream.write_all(b"\n").await?;
-        stream.flush().await?;
 
-        // Read response using BufReader
-        let mut buf_reader = BufReader::new(&mut *stream);
-        let mut line = String::new();
-        let read_fut = buf_reader.read_line(&mut line);
-        let response_str =
-            timeout(Duration::from_secs(self.config.read_timeout_secs), read_fut).await??;
-
-        if response_str == 0 {
-            return Err(anyhow::anyhow!("Connection closed by peer"));
+        {
+            let writer = self.writer_tx.lock().await;
+            let tx = writer.as_ref().ok_or_else(|| anyhow::anyhow!("Not connected"))?;
+            tx.send(request_str)
+                .map_err(|_| anyhow::anyhow!("Writer channel closed"))?;
         }
 
-        debug!("Received: {}", line);
-        let response: StratumResponse<R> = serde_json::from_str(&line)?;
+        let resp_val = match timeout(Duration::from_secs(self.config.read_timeout_secs), rx).await {
+            Ok(Ok(val)) => val,
+            Ok(Err(_)) => {
+                self.pending_requests.lock().await.remove(&id);
+                return Err(anyhow::anyhow!("Response channel closed before receiving response"));
+            }
+            Err(_) => {
+                self.pending_requests.lock().await.remove(&id);
+                return Err(anyhow::anyhow!("Request {} timed out", id));
+            }
+        };
+
+        debug!("Received response for {}: {}", id, resp_val);
+        let response: StratumResponse<R> = serde_json::from_value(resp_val)?;
         Ok(response)
-    }
-
-    /// Handle incoming messages (notifications and responses)
-    async fn handle_messages(&self) -> Result<()> {
-        let mut stream = self.stream.lock().await;
-        let stream = stream
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("Not connected"))?;
-
-        let mut buf_reader = BufReader::new(&mut *stream);
-        let mut line = String::new();
-
-        loop {
-            if !self.running.load(Ordering::Relaxed) {
-                break;
-            }
-
-            line.clear();
-            let read_fut = buf_reader.read_line(&mut line);
-            let n = tokio::select! {
-                result = timeout(Duration::from_secs(self.config.read_timeout_secs), read_fut) => {
-                    result??
-                }
-                _ = self.shutdown_notify.notified() => break,
-            };
-
-            if n == 0 {
-                return Err(anyhow::anyhow!("Connection closed by peer"));
-            }
-
-            if line.trim().is_empty() {
-                continue;
-            }
-
-            if let Err(e) = self.process_message(line.trim()).await {
-                error!("Failed to process message: {}", e);
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Process a single message
-    async fn process_message(&self, line: &str) -> Result<()> {
-        // Try to parse as notification (no id field)
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
-            if value.get("id").is_none() {
-                // It's a notification
-                if let Some(method) = value.get("method").and_then(|m| m.as_str()) {
-                    match method {
-                        "mining.notify" => {
-                            if let Some(params) = value.get("params") {
-                                let notify: MiningNotify = serde_json::from_value(params.clone())?;
-                                info!("New job: {}", notify.job_id);
-                                *self.current_job.lock().await = Some(notify.clone());
-                                self.emit_event(StratumEvent::NewJob(notify));
-                            }
-                        }
-                        "mining.set_difficulty" => {
-                            // Handle difficulty adjustment
-                            if let Some(params) = value.get("params") {
-                                if let Some(diff) = params.as_array().and_then(|a| a.first()) {
-                                    if let Some(diff_str) = diff.as_str() {
-                                        info!("Difficulty set to: {}", diff_str);
-                                    }
-                                }
-                            }
-                        }
-                        _ => {
-                            debug!("Unknown notification: {}", method);
-                        }
-                    }
-                }
-            } else {
-                // It's a response to our request - handled in send_request
-                debug!("Response received: {}", line);
-            }
-        }
-
-        Ok(())
     }
 
     /// Emit an event
     fn emit_event(&self, event: StratumEvent) {
-        if self.event_tx.send(event).is_err() {
-            // Receiver dropped
-        }
+        let _ = self.event_tx.send(event);
     }
 }
 

@@ -10,7 +10,7 @@ fn main() {
         0x1d, 0x1d, 0xac, 0x2b, 0x7c,
     ];
 
-    let first = Sha256::digest(&genesis_header);
+    let first = Sha256::digest(genesis_header);
     let second = Sha256::digest(first);
     let hash: [u8; 32] = second.into();
 

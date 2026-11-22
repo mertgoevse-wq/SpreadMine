@@ -4,7 +4,8 @@
 //! difficulty adjustment, and worker management.
 
 use crate::protocol::{
-    MiningAuthorize, MiningSubmit, MiningSubscribe, StratumError, StratumResponse, SubscribeResult,
+    MiningAuthorize, MiningNotify, MiningSubmit, MiningSubscribe, StratumError, StratumResponse,
+    SubscribeResult,
 };
 use anyhow::Result;
 use bitcoin::blockdata::block::Header;
@@ -149,6 +150,7 @@ pub struct StratumServer {
     config: StratumServerConfig,
     event_tx: mpsc::UnboundedSender<StratumServerEvent>,
     workers: Arc<RwLock<HashMap<u64, Worker>>>,
+    worker_senders: Arc<RwLock<HashMap<u64, mpsc::UnboundedSender<String>>>>,
     jobs: Arc<RwLock<HashMap<String, MiningJob>>>,
     current_job: Arc<RwLock<Option<MiningJob>>>,
     next_worker_id: AtomicU64,
@@ -194,6 +196,7 @@ impl StratumServer {
             config,
             event_tx,
             workers: Arc::new(RwLock::new(HashMap::new())),
+            worker_senders: Arc::new(RwLock::new(HashMap::new())),
             jobs: Arc::new(RwLock::new(HashMap::new())),
             current_job: Arc::new(RwLock::new(None)),
             next_worker_id: AtomicU64::new(1),
@@ -205,6 +208,16 @@ impl StratumServer {
         (server, event_rx)
     }
 
+    /// Register a worker sender channel
+    pub async fn register_worker_sender(&self, worker_id: u64, tx: mpsc::UnboundedSender<String>) {
+        self.worker_senders.write().await.insert(worker_id, tx);
+    }
+
+    /// Unregister a worker sender channel
+    pub async fn unregister_worker_sender(&self, worker_id: u64) {
+        self.worker_senders.write().await.remove(&worker_id);
+    }
+
     /// Set template provider
     pub async fn set_template_provider(&self, provider: DynTemplateProvider) {
         *self.template_provider.lock().await = Some(provider);
@@ -212,10 +225,15 @@ impl StratumServer {
 
     /// Start the server
     pub async fn start(&self) -> Result<()> {
-        self.running.store(true, Ordering::Relaxed);
-
         let listener = TcpListener::bind(&self.config.listen_addr).await?;
-        info!("Stratum server listening on {}", self.config.listen_addr);
+        self.start_with_listener(listener).await
+    }
+
+    /// Start the server with a pre-bound TcpListener
+    pub async fn start_with_listener(&self, listener: TcpListener) -> Result<()> {
+        self.running.store(true, Ordering::Relaxed);
+        let local_addr = listener.local_addr()?;
+        info!("Stratum server listening on {}", local_addr);
 
         // Start background tasks
         let job_broadcaster = self.start_job_broadcaster();
@@ -283,15 +301,16 @@ impl StratumServer {
     /// Broadcast job to all workers
     pub async fn broadcast_job(&self) -> Result<()> {
         let current_job = self.current_job.read().await.clone();
-        let Some(_job) = current_job else {
+        let Some(job) = current_job else {
             return Ok(());
         };
 
         let workers = self.workers.read().await;
         for worker in workers.values() {
             if worker.authorized && worker.subscribed {
-                // In a real implementation, send notification to worker
-                // This would require maintaining per-worker channels
+                if let Err(e) = self.send_job_notification(worker.id, &job).await {
+                    warn!("Failed to notify worker {}: {}", worker.id, e);
+                }
             }
         }
         Ok(())
@@ -321,12 +340,33 @@ impl StratumServer {
         };
 
         self.workers.write().await.insert(worker_id, worker.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        self.worker_senders
+            .write()
+            .await
+            .insert(worker_id, tx.clone());
+
         self.emit_event(StratumServerEvent::WorkerConnected {
             worker_id,
             address: addr,
         });
 
-        let mut stream = BufReader::new(stream);
+        let (read_half, mut write_half) = stream.into_split();
+        let writer_task = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if write_half.write_all(msg.as_bytes()).await.is_err() {
+                    break;
+                }
+                if write_half.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                if write_half.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut stream = BufReader::new(read_half);
         let mut line = String::new();
         let mut request_id = 0u64;
 
@@ -352,7 +392,7 @@ impl StratumServer {
             }
 
             match self
-                .process_worker_message(worker_id, &mut stream, line.trim(), &mut request_id)
+                .process_worker_message(worker_id, &tx, line.trim(), &mut request_id)
                 .await
             {
                 Ok(should_continue) => {
@@ -362,14 +402,15 @@ impl StratumServer {
                 }
                 Err(e) => {
                     error!("Worker {} message error: {}", worker_id, e);
-                    self.send_error(&mut stream, request_id, -1, &e.to_string())
-                        .await?;
+                    self.send_error(&tx, request_id, -1, &e.to_string()).await?;
                 }
             }
         }
 
         // Cleanup
+        self.worker_senders.write().await.remove(&worker_id);
         self.workers.write().await.remove(&worker_id);
+        writer_task.abort();
         self.emit_event(StratumServerEvent::WorkerDisconnected {
             worker_id,
             reason: "Disconnected".to_string(),
@@ -383,7 +424,7 @@ impl StratumServer {
     async fn process_worker_message(
         &self,
         worker_id: u64,
-        stream: &mut BufReader<TcpStream>,
+        tx: &mpsc::UnboundedSender<String>,
         line: &str,
         request_id: &mut u64,
     ) -> Result<bool> {
@@ -399,22 +440,21 @@ impl StratumServer {
 
         match method {
             "mining.subscribe" => {
-                self.handle_subscribe(worker_id, stream, id, params).await?;
+                self.handle_subscribe(worker_id, tx, id, params).await?;
             }
             "mining.authorize" => {
-                self.handle_authorize(worker_id, stream, id, params).await?;
+                self.handle_authorize(worker_id, tx, id, params).await?;
             }
             "mining.submit" => {
-                self.handle_submit(worker_id, stream, id, params).await?;
+                self.handle_submit(worker_id, tx, id, params).await?;
             }
             "mining.extranonce.subscribe" => {
                 // Optional extranonce subscription
-                self.send_result(stream, id, serde_json::json!(true))
-                    .await?;
+                self.send_result(tx, id, serde_json::json!(true)).await?;
             }
             _ => {
                 debug!("Unknown method: {}", method);
-                self.send_error(stream, id, -1, "Unknown method").await?;
+                self.send_error(tx, id, -1, "Unknown method").await?;
             }
         }
 
@@ -425,7 +465,7 @@ impl StratumServer {
     async fn handle_subscribe(
         &self,
         worker_id: u64,
-        stream: &mut BufReader<TcpStream>,
+        tx: &mpsc::UnboundedSender<String>,
         id: u64,
         params: Option<serde_json::Value>,
     ) -> Result<()> {
@@ -458,7 +498,7 @@ impl StratumServer {
             extranonce2_size: 4,
         };
 
-        self.send_result(stream, id, result).await?;
+        self.send_result(tx, id, result).await?;
         Ok(())
     }
 
@@ -466,7 +506,7 @@ impl StratumServer {
     async fn handle_authorize(
         &self,
         worker_id: u64,
-        stream: &mut BufReader<TcpStream>,
+        tx: &mpsc::UnboundedSender<String>,
         id: u64,
         params: Option<serde_json::Value>,
     ) -> Result<()> {
@@ -500,7 +540,7 @@ impl StratumServer {
             self.send_job_notification(worker_id, &job).await?;
         }
 
-        self.send_result(stream, id, true).await?;
+        self.send_result(tx, id, true).await?;
         Ok(())
     }
 
@@ -508,7 +548,7 @@ impl StratumServer {
     async fn handle_submit(
         &self,
         worker_id: u64,
-        stream: &mut BufReader<TcpStream>,
+        tx: &mpsc::UnboundedSender<String>,
         id: u64,
         params: Option<serde_json::Value>,
     ) -> Result<()> {
@@ -560,7 +600,7 @@ impl StratumServer {
             );
         }
 
-        self.send_result(stream, id, result.valid).await?;
+        self.send_result(tx, id, result.valid).await?;
         Ok(())
     }
 
@@ -640,17 +680,39 @@ impl StratumServer {
     }
 
     /// Send job notification to worker
-    async fn send_job_notification(&self, worker_id: u64, job: &MiningJob) -> Result<()> {
-        // In a real implementation, this would send to a per-worker channel
-        // For now, we just log it
-        debug!("Would send job {} to worker {}", job.job_id, worker_id);
+    pub async fn send_job_notification(&self, worker_id: u64, job: &MiningJob) -> Result<()> {
+        let notify = MiningNotify {
+            job_id: job.job_id.clone(),
+            prev_hash: job.prev_hash.to_string(),
+            coinbase1: job.coinbase1.clone(),
+            coinbase2: job.coinbase2.clone(),
+            merkle_branch: job.merkle_branch.iter().map(|h| h.to_string()).collect(),
+            version: format!("{:08x}", job.version),
+            nbits: format!("{:08x}", job.nbits.to_consensus()),
+            ntime: format!("{:08x}", job.ntime),
+            clean_jobs: job.clean_jobs,
+        };
+        let msg = serde_json::json!({
+            "id": serde_json::Value::Null,
+            "method": "mining.notify",
+            "params": notify,
+        });
+        let json_str = serde_json::to_string(&msg)?;
+        let senders = self.worker_senders.read().await;
+        if let Some(tx) = senders.get(&worker_id) {
+            let _ = tx.send(json_str);
+            debug!(
+                "Sent job {} notification to worker {}",
+                job.job_id, worker_id
+            );
+        }
         Ok(())
     }
 
     /// Send JSON-RPC result
     async fn send_result<T: Serialize>(
         &self,
-        stream: &mut BufReader<TcpStream>,
+        tx: &mpsc::UnboundedSender<String>,
         id: u64,
         result: T,
     ) -> Result<()> {
@@ -660,16 +722,15 @@ impl StratumServer {
             error: None,
         };
         let json = serde_json::to_string(&response)?;
-        stream.write_all(json.as_bytes()).await?;
-        stream.write_all(b"\n").await?;
-        stream.flush().await?;
+        tx.send(json)
+            .map_err(|_| anyhow::anyhow!("Worker channel closed"))?;
         Ok(())
     }
 
     /// Send JSON-RPC error
     async fn send_error(
         &self,
-        stream: &mut BufReader<TcpStream>,
+        tx: &mpsc::UnboundedSender<String>,
         id: u64,
         code: i32,
         message: &str,
@@ -683,9 +744,8 @@ impl StratumServer {
             }),
         };
         let json = serde_json::to_string(&response)?;
-        stream.write_all(json.as_bytes()).await?;
-        stream.write_all(b"\n").await?;
-        stream.flush().await?;
+        tx.send(json)
+            .map_err(|_| anyhow::anyhow!("Worker channel closed"))?;
         Ok(())
     }
 
@@ -792,6 +852,7 @@ impl StratumServer {
             config: self.config.clone(),
             event_tx: self.event_tx.clone(),
             workers: self.workers.clone(),
+            worker_senders: self.worker_senders.clone(),
             jobs: self.jobs.clone(),
             current_job: self.current_job.clone(),
             next_worker_id: AtomicU64::new(0), // Not used in worker handler
@@ -815,6 +876,7 @@ impl Clone for StratumServer {
             config: self.config.clone(),
             event_tx: self.event_tx.clone(),
             workers: self.workers.clone(),
+            worker_senders: self.worker_senders.clone(),
             jobs: self.jobs.clone(),
             current_job: self.current_job.clone(),
             next_worker_id: AtomicU64::new(0),
@@ -860,5 +922,81 @@ mod tests {
             created_at: Instant::now(),
         };
         assert_eq!(job.job_id, "test_1");
+    }
+
+    #[tokio::test]
+    async fn test_send_job_notification() {
+        let config = StratumServerConfig::default();
+        let (server, _rx) = StratumServer::new(config);
+        let worker_id = 42;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        server.register_worker_sender(worker_id, tx).await;
+
+        let job = MiningJob {
+            job_id: "test_job_1".to_string(),
+            prev_hash: BlockHash::from_slice(&[1u8; 32]).unwrap(),
+            coinbase1: "01000000".to_string(),
+            coinbase2: "ffffffff".to_string(),
+            merkle_branch: vec![],
+            version: 0x20000000,
+            nbits: CompactTarget::from_consensus(0x1d00ffff),
+            ntime: 1234567890,
+            clean_jobs: true,
+            target: Target::from_compact(CompactTarget::from_consensus(0x1d00ffff)),
+            created_at: Instant::now(),
+        };
+
+        server.send_job_notification(worker_id, &job).await.unwrap();
+
+        let msg = rx.recv().await.expect("Expected notification message");
+        let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(val["method"], "mining.notify");
+        assert_eq!(val["params"]["job_id"], "test_job_1");
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_job() {
+        let config = StratumServerConfig::default();
+        let (server, _rx) = StratumServer::new(config);
+        let worker_id = 99;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        server.register_worker_sender(worker_id, tx).await;
+
+        let worker = Worker {
+            id: worker_id,
+            name: "test_worker".to_string(),
+            address: "127.0.0.1:1234".parse().unwrap(),
+            authorized: true,
+            subscribed: true,
+            extranonce1: "00000063".to_string(),
+            difficulty: 1.0,
+            last_share: None,
+            valid_shares: 0,
+            invalid_shares: 0,
+            connected_at: Instant::now(),
+        };
+        server.workers.write().await.insert(worker_id, worker);
+
+        let job = MiningJob {
+            job_id: "broadcast_job_1".to_string(),
+            prev_hash: BlockHash::from_slice(&[2u8; 32]).unwrap(),
+            coinbase1: "02000000".to_string(),
+            coinbase2: "ffffffff".to_string(),
+            merkle_branch: vec![],
+            version: 0x20000000,
+            nbits: CompactTarget::from_consensus(0x1d00ffff),
+            ntime: 1234567890,
+            clean_jobs: true,
+            target: Target::from_compact(CompactTarget::from_consensus(0x1d00ffff)),
+            created_at: Instant::now(),
+        };
+        server.set_job(job).await;
+
+        server.broadcast_job().await.unwrap();
+
+        let msg = rx.recv().await.expect("Expected broadcast message");
+        let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(val["method"], "mining.notify");
+        assert_eq!(val["params"]["job_id"], "broadcast_job_1");
     }
 }

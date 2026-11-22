@@ -14,8 +14,15 @@ use crate::cpu_features::{CpuFeatures, ImplementationTier};
 use crate::midstate::{compute_midstate_from_header, HeaderTail, Midstate};
 use crate::target::Target;
 
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::{
+    __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_blend_epi16, _mm_loadu_si128, _mm_set_epi32,
+    _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi32,
+    _mm_storeu_si128,
+};
+
 /// SHA-256 initial hash values (IV)
-const SHA256_IV: [u32; 8] = [
+pub const SHA256_IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
@@ -133,19 +140,11 @@ pub fn sha256d_verify_genesis() -> bool {
     hash_be == expected
 }
 
-/// Scalar SHA-256 compression function (portable fallback)
-fn sha256_compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
+/// Scalar SHA-256 block compression
+#[inline(always)]
+pub fn sha256_compress_words(state: &mut [u32; 8], w_in: &[u32; 16]) {
     let mut w = [0u32; 64];
-
-    // Load message schedule (big-endian)
-    for i in 0..16 {
-        w[i] = u32::from_be_bytes([
-            block[i * 4],
-            block[i * 4 + 1],
-            block[i * 4 + 2],
-            block[i * 4 + 3],
-        ]);
-    }
+    w[..16].copy_from_slice(w_in);
 
     // Extend message schedule
     for i in 16..64 {
@@ -199,34 +198,43 @@ fn sha256_compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
     state[7] = state[7].wrapping_add(h);
 }
 
-/// Scalar double SHA-256 with midstate optimization
-fn sha256d_scalar_midstate(midstate: &Midstate, tail: &HeaderTail) -> [u8; 32] {
-    // Build the second block: tail (16 bytes) + padding + length
-    let mut block2 = [0u8; 64];
-    block2[..16].copy_from_slice(&tail.bytes);
-    block2[16] = 0x80;
-    // Length = 80 * 8 = 640 bits = 0x280
-    block2[60] = 0x02;
-    block2[61] = 0x80;
-
-    // Inner hash: start from midstate, process block2
+/// Computes double SHA-256 state words directly using midstate optimization (zero-copy)
+#[inline(always)]
+pub fn sha256d_midstate_words(midstate: &Midstate, w_block2: &[u32; 16]) -> [u32; 8] {
+    // Inner hash: start from midstate, process block2 words
     let mut inner_state = midstate.state;
-    sha256_compress_scalar(&mut inner_state, &block2);
+    sha256_compress_words(&mut inner_state, w_block2);
 
-    // Outer hash: hash the inner result + padding
-    let mut outer_block = [0u8; 64];
-    for i in 0..8 {
-        outer_block[i * 4] = (inner_state[i] >> 24) as u8;
-        outer_block[i * 4 + 1] = (inner_state[i] >> 16) as u8;
-        outer_block[i * 4 + 2] = (inner_state[i] >> 8) as u8;
-        outer_block[i * 4 + 3] = inner_state[i] as u8;
-    }
-    outer_block[32] = 0x80;
-    outer_block[60] = 0x01;
-    outer_block[61] = 0x00; // 256 bits = 0x100
+    // Outer hash: process inner_state + padding directly in word domain
+    let mut w_outer = [0u32; 16];
+    w_outer[..8].copy_from_slice(&inner_state);
+    w_outer[8] = 0x80000000;
+    // w_outer[9..15] are already 0
+    w_outer[15] = 0x00000100; // 256 bits = 0x100
 
     let mut outer_state = SHA256_IV;
-    sha256_compress_scalar(&mut outer_state, &outer_block);
+    sha256_compress_words(&mut outer_state, &w_outer);
+
+    outer_state
+}
+
+/// Scalar double SHA-256 with midstate optimization
+pub fn sha256d_scalar_midstate(midstate: &Midstate, tail: &HeaderTail) -> [u8; 32] {
+    let mut w_block2 = [0u32; 16];
+    w_block2[0] = u32::from_be_bytes([tail.bytes[0], tail.bytes[1], tail.bytes[2], tail.bytes[3]]);
+    w_block2[1] = u32::from_be_bytes([tail.bytes[4], tail.bytes[5], tail.bytes[6], tail.bytes[7]]);
+    w_block2[2] =
+        u32::from_be_bytes([tail.bytes[8], tail.bytes[9], tail.bytes[10], tail.bytes[11]]);
+    w_block2[3] = u32::from_be_bytes([
+        tail.bytes[12],
+        tail.bytes[13],
+        tail.bytes[14],
+        tail.bytes[15],
+    ]);
+    w_block2[4] = 0x80000000;
+    w_block2[15] = 0x00000280;
+
+    let outer_state = sha256d_midstate_words(midstate, &w_block2);
 
     // Convert to bytes (big-endian)
     let mut result = [0u8; 32];
@@ -240,6 +248,7 @@ fn sha256d_scalar_midstate(midstate: &Midstate, tail: &HeaderTail) -> [u8; 32] {
 }
 
 /// Check if hash meets target (scalar)
+#[inline(always)]
 fn hash_meets_target_scalar(hash_words: &[u32; 8], target_words: &[u32; 8]) -> bool {
     for i in 0..8 {
         if hash_words[i] < target_words[i] {
@@ -251,33 +260,245 @@ fn hash_meets_target_scalar(hash_words: &[u32; 8], target_words: &[u32; 8]) -> b
     true
 }
 
-/// Scan nonce range with scalar implementation
-pub fn scan_nonces_scalar(work: &WorkUnit, start_nonce: u32, count: u32) -> Option<HashResult> {
-    let mut tail = work.tail;
+/// SHA-256 round constants packed for SHA-NI (K32X4 format)
+/// Each __m128i holds 4 consecutive 32-bit constants: [K[i+3], K[i+2], K[i+1], K[i]]
+/// This matches the _mm_sha256rnds2_epu32 instruction's expected key ordering
+/// Initialized at runtime since __m128i cannot be used in const context
+#[cfg(target_arch = "x86_64")]
+fn k32x4() -> [__m128i; 16] {
+    // _mm_set_epi32(e3, e2, e1, e0) sets lanes from high to low: e3=e3, e2=e2, e1=e1, e0=e0
+    // We want lanes [K[i+3], K[i+2], K[i+1], K[i]] in that order
+    // So we call _mm_set_epi32(K[i+3], K[i+2], K[i+1], K[i])
+    unsafe {
+        [
+            _mm_set_epi32(K[3] as i32, K[2] as i32, K[1] as i32, K[0] as i32),
+            _mm_set_epi32(K[7] as i32, K[6] as i32, K[5] as i32, K[4] as i32),
+            _mm_set_epi32(K[11] as i32, K[10] as i32, K[9] as i32, K[8] as i32),
+            _mm_set_epi32(K[15] as i32, K[14] as i32, K[13] as i32, K[12] as i32),
+            _mm_set_epi32(K[19] as i32, K[18] as i32, K[17] as i32, K[16] as i32),
+            _mm_set_epi32(K[23] as i32, K[22] as i32, K[21] as i32, K[20] as i32),
+            _mm_set_epi32(K[27] as i32, K[26] as i32, K[25] as i32, K[24] as i32),
+            _mm_set_epi32(K[31] as i32, K[30] as i32, K[29] as i32, K[28] as i32),
+            _mm_set_epi32(K[35] as i32, K[34] as i32, K[33] as i32, K[32] as i32),
+            _mm_set_epi32(K[39] as i32, K[38] as i32, K[37] as i32, K[36] as i32),
+            _mm_set_epi32(K[43] as i32, K[42] as i32, K[41] as i32, K[40] as i32),
+            _mm_set_epi32(K[47] as i32, K[46] as i32, K[45] as i32, K[44] as i32),
+            _mm_set_epi32(K[51] as i32, K[50] as i32, K[49] as i32, K[48] as i32),
+            _mm_set_epi32(K[55] as i32, K[54] as i32, K[53] as i32, K[52] as i32),
+            _mm_set_epi32(K[59] as i32, K[58] as i32, K[57] as i32, K[56] as i32),
+            _mm_set_epi32(K[63] as i32, K[62] as i32, K[61] as i32, K[60] as i32),
+        ]
+    }
+}
 
-    for (hashes_count, i) in (0..count).enumerate() {
+// SHA-NI inner functions - compiled with target_feature but always available to call at runtime
+// when the CPU supports the features (checked via is_x86_feature_detected! in safe wrappers)
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn schedule(v0: __m128i, v1: __m128i, v2: __m128i, v3: __m128i) -> __m128i {
+    let t1 = _mm_sha256msg1_epu32(v0, v1);
+    let t2 = _mm_alignr_epi8(v3, v2, 4);
+    let t3 = _mm_add_epi32(t1, t2);
+    _mm_sha256msg2_epu32(t3, v3)
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! rounds4 {
+    ($abef:ident, $cdgh:ident, $rest:expr, $k:expr) => {{
+        let t1 = _mm_add_epi32($rest, $k);
+        $cdgh = _mm_sha256rnds2_epu32($cdgh, $abef, t1);
+        let t2 = _mm_shuffle_epi32(t1, 0x0E);
+        $abef = _mm_sha256rnds2_epu32($abef, $cdgh, t2);
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! schedule_rounds4 {
+    (
+        $abef:ident, $cdgh:ident,
+        $w0:expr, $w1:expr, $w2:expr, $w3:expr, $w4:ident,
+        $k:expr
+    ) => {{
+        $w4 = schedule($w0, $w1, $w2, $w3);
+        rounds4!($abef, $cdgh, $w4, $k);
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+unsafe fn sha256_compress_sha_ni_inner(state: &mut [u32; 8], w_block: &[u32; 16]) {
+    let state_ptr = state.as_ptr() as *const __m128i;
+    let dcba = _mm_loadu_si128(state_ptr.add(0));
+    let efgh = _mm_loadu_si128(state_ptr.add(1));
+
+    let cdab = _mm_shuffle_epi32(dcba, 0xB1);
+    let efgh = _mm_shuffle_epi32(efgh, 0x1B);
+    let mut abef = _mm_alignr_epi8(cdab, efgh, 8);
+    let mut cdgh = _mm_blend_epi16(efgh, cdab, 0xF0);
+
+    let abef_save = abef;
+    let cdgh_save = cdgh;
+
+    let k = k32x4();
+
+    let data_ptr = w_block.as_ptr() as *const __m128i;
+    let mut w0 = _mm_loadu_si128(data_ptr.add(0));
+    let mut w1 = _mm_loadu_si128(data_ptr.add(1));
+    let mut w2 = _mm_loadu_si128(data_ptr.add(2));
+    let mut w3 = _mm_loadu_si128(data_ptr.add(3));
+    let mut w4;
+
+    rounds4!(abef, cdgh, w0, k[0]);
+    rounds4!(abef, cdgh, w1, k[1]);
+    rounds4!(abef, cdgh, w2, k[2]);
+    rounds4!(abef, cdgh, w3, k[3]);
+    schedule_rounds4!(abef, cdgh, w0, w1, w2, w3, w4, k[4]);
+    schedule_rounds4!(abef, cdgh, w1, w2, w3, w4, w0, k[5]);
+    schedule_rounds4!(abef, cdgh, w2, w3, w4, w0, w1, k[6]);
+    schedule_rounds4!(abef, cdgh, w3, w4, w0, w1, w2, k[7]);
+    schedule_rounds4!(abef, cdgh, w4, w0, w1, w2, w3, k[8]);
+    schedule_rounds4!(abef, cdgh, w0, w1, w2, w3, w4, k[9]);
+    schedule_rounds4!(abef, cdgh, w1, w2, w3, w4, w0, k[10]);
+    schedule_rounds4!(abef, cdgh, w2, w3, w4, w0, w1, k[11]);
+    schedule_rounds4!(abef, cdgh, w3, w4, w0, w1, w2, k[12]);
+    schedule_rounds4!(abef, cdgh, w4, w0, w1, w2, w3, k[13]);
+    schedule_rounds4!(abef, cdgh, w0, w1, w2, w3, w4, k[14]);
+    schedule_rounds4!(abef, cdgh, w1, w2, w3, w4, w0, k[15]);
+
+    abef = _mm_add_epi32(abef, abef_save);
+    cdgh = _mm_add_epi32(cdgh, cdgh_save);
+
+    let feba = _mm_shuffle_epi32(abef, 0x1B);
+    let dchg = _mm_shuffle_epi32(cdgh, 0xB1);
+    let dcba = _mm_blend_epi16(feba, dchg, 0xF0);
+    let hgef = _mm_alignr_epi8(dchg, feba, 8);
+
+    let state_ptr_mut = state.as_mut_ptr() as *mut __m128i;
+    _mm_storeu_si128(state_ptr_mut.add(0), dcba);
+    _mm_storeu_si128(state_ptr_mut.add(1), hgef);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+unsafe fn sha256d_midstate_sha_ni_inner(midstate: &Midstate, w_block2: &[u32; 16]) -> [u32; 8] {
+    // Inner hash: start from midstate, process block2
+    let mut inner_state = midstate.state;
+    sha256_compress_sha_ni_inner(&mut inner_state, w_block2);
+
+    // Outer hash: process inner_state + padding
+    let mut w_outer = [0u32; 16];
+    w_outer[..8].copy_from_slice(&inner_state);
+    w_outer[8] = 0x80000000;
+    w_outer[15] = 0x00000100; // 256 bits = 0x100
+
+    let mut outer_state = SHA256_IV;
+    sha256_compress_sha_ni_inner(&mut outer_state, &w_outer);
+
+    outer_state
+}
+
+/// Safe wrapper for SHA-NI block compression with runtime CPU feature detection
+#[cfg(target_arch = "x86_64")]
+pub fn sha256_compress_sha_ni(state: &mut [u32; 8], w_block: &[u32; 16]) {
+    if is_x86_feature_detected!("sha") {
+        unsafe { sha256_compress_sha_ni_inner(state, w_block) };
+    } else {
+        // Fallback to scalar
+        sha256_compress_words(state, w_block);
+    }
+}
+
+/// Safe wrapper for SHA-NI midstate SHA-256d with runtime CPU feature detection
+#[cfg(target_arch = "x86_64")]
+pub fn sha256d_midstate_sha_ni(midstate: &Midstate, w_block2: &[u32; 16]) -> [u32; 8] {
+    if is_x86_feature_detected!("sha") {
+        unsafe { sha256d_midstate_sha_ni_inner(midstate, w_block2) }
+    } else {
+        sha256d_midstate_words(midstate, w_block2)
+    }
+}
+
+/// Scan nonce range with SHA-NI implementation
+#[cfg(target_arch = "x86_64")]
+pub fn scan_nonces_sha_ni(work: &WorkUnit, start_nonce: u32, count: u32) -> Option<HashResult> {
+    if !is_x86_feature_detected!("sha") {
+        return scan_nonces_scalar(work, start_nonce, count);
+    }
+
+    let tail = &work.tail;
+    let mut w_block2 = [0u32; 16];
+    w_block2[0] = u32::from_be_bytes([tail.bytes[0], tail.bytes[1], tail.bytes[2], tail.bytes[3]]);
+    w_block2[1] = u32::from_be_bytes([tail.bytes[4], tail.bytes[5], tail.bytes[6], tail.bytes[7]]);
+    // w_block2[2] holds the nonce and is updated per iteration
+    w_block2[3] = u32::from_be_bytes([
+        tail.bytes[12],
+        tail.bytes[13],
+        tail.bytes[14],
+        tail.bytes[15],
+    ]);
+    w_block2[4] = 0x80000000;
+    w_block2[15] = 0x00000280;
+
+    for i in 0..count {
         let nonce = start_nonce.wrapping_add(i);
-        tail.set_nonce(nonce);
+        w_block2[2] = nonce.swap_bytes();
 
-        let hash = sha256d_scalar_midstate(&work.midstate, &tail);
+        let outer_state = sha256d_midstate_sha_ni(&work.midstate, &w_block2);
 
-        // Convert hash to words for comparison
-        let mut hash_words = [0u32; 8];
-        for j in 0..8 {
-            hash_words[j] = u32::from_be_bytes([
-                hash[j * 4],
-                hash[j * 4 + 1],
-                hash[j * 4 + 2],
-                hash[j * 4 + 3],
-            ]);
-        }
-
-        if hash_meets_target_scalar(&hash_words, &work.target_words) {
-            let hashes = hashes_count as u64 + 1;
+        if hash_meets_target_scalar(&outer_state, &work.target_words) {
+            let mut hash = [0u8; 32];
+            for j in 0..8 {
+                hash[j * 4] = (outer_state[j] >> 24) as u8;
+                hash[j * 4 + 1] = (outer_state[j] >> 16) as u8;
+                hash[j * 4 + 2] = (outer_state[j] >> 8) as u8;
+                hash[j * 4 + 3] = outer_state[j] as u8;
+            }
             return Some(HashResult {
                 nonce,
                 hash,
-                hashes_computed: hashes,
+                hashes_computed: (i as u64) + 1,
+            });
+        }
+    }
+
+    None
+}
+
+/// Scan nonce range with scalar implementation
+pub fn scan_nonces_scalar(work: &WorkUnit, start_nonce: u32, count: u32) -> Option<HashResult> {
+    let tail = &work.tail;
+    let mut w_block2 = [0u32; 16];
+    w_block2[0] = u32::from_be_bytes([tail.bytes[0], tail.bytes[1], tail.bytes[2], tail.bytes[3]]);
+    w_block2[1] = u32::from_be_bytes([tail.bytes[4], tail.bytes[5], tail.bytes[6], tail.bytes[7]]);
+    // w_block2[2] holds the nonce and is updated per iteration
+    w_block2[3] = u32::from_be_bytes([
+        tail.bytes[12],
+        tail.bytes[13],
+        tail.bytes[14],
+        tail.bytes[15],
+    ]);
+    w_block2[4] = 0x80000000;
+    w_block2[15] = 0x00000280;
+
+    for i in 0..count {
+        let nonce = start_nonce.wrapping_add(i);
+        w_block2[2] = nonce.swap_bytes();
+
+        let outer_state = sha256d_midstate_words(&work.midstate, &w_block2);
+
+        if hash_meets_target_scalar(&outer_state, &work.target_words) {
+            let mut hash = [0u8; 32];
+            for j in 0..8 {
+                hash[j * 4] = (outer_state[j] >> 24) as u8;
+                hash[j * 4 + 1] = (outer_state[j] >> 16) as u8;
+                hash[j * 4 + 2] = (outer_state[j] >> 8) as u8;
+                hash[j * 4 + 3] = outer_state[j] as u8;
+            }
+            return Some(HashResult {
+                nonce,
+                hash,
+                hashes_computed: (i as u64) + 1,
             });
         }
     }
@@ -325,15 +546,13 @@ impl MiningEngine {
         }
     }
 
-    // SHA-NI implementation (requires target_feature)
-    #[cfg(all(target_arch = "x86_64", target_feature = "sha"))]
+    // SHA-NI implementation using safe runtime-detected wrapper
+    #[cfg(target_arch = "x86_64")]
     fn scan_sha_ni(&self, work: &WorkUnit, start_nonce: u32, count: u32) -> Option<HashResult> {
-        // TODO: Implement SHA-NI accelerated version
-        // For now, fall back to scalar
-        scan_nonces_scalar(work, start_nonce, count)
+        scan_nonces_sha_ni(work, start_nonce, count)
     }
 
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "sha")))]
+    #[cfg(not(target_arch = "x86_64"))]
     fn scan_sha_ni(&self, work: &WorkUnit, start_nonce: u32, count: u32) -> Option<HashResult> {
         scan_nonces_scalar(work, start_nonce, count)
     }

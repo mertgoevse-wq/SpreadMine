@@ -26,7 +26,9 @@ pub use cpu_features::{CpuFeatures, ImplementationTier};
 pub use midstate::{compute_midstate, Midstate};
 #[cfg(feature = "std")]
 pub use sha256d::{
-    scan_nonces_scalar, sha256d, sha256d_verify_genesis, HashResult, MiningEngine, WorkUnit,
+    scan_nonces_scalar, sha256_compress_sha_ni, sha256_compress_words, sha256d,
+    sha256d_midstate_sha_ni, sha256d_midstate_words, sha256d_verify_genesis, HashResult,
+    MiningEngine, WorkUnit, SHA256_IV,
 };
 #[cfg(feature = "std")]
 pub use target::Target;

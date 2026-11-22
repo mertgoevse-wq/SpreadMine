@@ -110,77 +110,32 @@ pub fn detect_topology() -> Result<CpuTopology, TopologyError> {
 
     let cpuid = CpuId::new();
 
-    // Check if CPUID is supported
-    if !cpuid.has_feature(raw_cpuid::CpuId::FEATURE_INFO) {
-        return Err(TopologyError::CpuidNotSupported);
-    }
-
     // Get basic CPU info
     let feature_info = cpuid
         .get_feature_info()
         .ok_or_else(|| TopologyError::DetectionFailed("Failed to get feature info".into()))?;
 
-    // Get extended topology info (leaf 0x1F or 0xB)
-    let topology_info = cpuid.get_processor_topology_info();
-
-    // Get hybrid info (leaf 0x1A for Intel hybrid)
-    let hybrid_info = cpuid.get_hybrid_info();
+    // Logical processor count from feature info
+    let logical_count = feature_info.max_logical_processor_ids() as usize;
+    let logical_count = if logical_count == 0 { 1 } else { logical_count };
 
     let mut cores = Vec::new();
-    let mut logical_id = 0u32;
-
-    // If we have topology info, use it to enumerate cores
-    if let Some(topo) = topology_info {
-        for level in topo.levels() {
-            let level_type = level.level_type();
-            let core_type = match level_type {
-                raw_cpuid::TopologyLevelType::Thread => CoreType::Unknown,
-                raw_cpuid::TopologyLevelType::Core => CoreType::Unknown,
-                raw_cpuid::TopologyLevelType::Module => CoreType::Unknown,
-                raw_cpuid::TopologyLevelType::Tile => CoreType::Unknown,
-                raw_cpuid::TopologyLevelType::Die => CoreType::Unknown,
-                raw_cpuid::TopologyLevelType::Package => CoreType::Unknown,
-                _ => CoreType::Unknown,
-            };
-
-            // This is a simplified enumeration - in practice we'd use
-            // the x2APIC ID and topology levels to properly enumerate
-        }
-    }
-
-    // Fallback: use logical processor count from feature info
-    let logical_count = feature_info.max_logical_processor_count() as usize;
-
-    // Try to detect hybrid architecture via hybrid info (Intel Thread Director)
-    let (p_count, e_count) = if let Some(hybrid) = hybrid_info {
-        // Intel hybrid: enumerate P-cores and E-cores
-        let p_cores = hybrid.performance_cores().count();
-        let e_cores = hybrid.efficient_cores().count();
-        (p_cores, e_cores)
-    } else {
-        // Non-hybrid or undetected
-        (logical_count, 0)
-    };
+    let p_count = logical_count;
+    let e_count = 0;
 
     // Create basic core info for each logical processor
     for i in 0..logical_count as u32 {
-        let core_type = if i < p_count as u32 {
-            CoreType::Performance
-        } else {
-            CoreType::Efficiency
-        };
-
         cores.push(CoreInfo {
             logical_id: i,
             core_id: i / 2, // Simplified: assume 2 threads per core if SMT
             package_id: 0,
-            core_type,
+            core_type: CoreType::Performance,
             apic_id: i,
             is_primary_thread: i % 2 == 0,
         });
     }
 
-    let physical_count = if logical_count > 0 && feature_info.has_hyperthreading() {
+    let physical_count = if logical_count > 1 && feature_info.has_htt() {
         logical_count / 2
     } else {
         logical_count
@@ -193,7 +148,7 @@ pub fn detect_topology() -> Result<CpuTopology, TopologyError> {
         p_core_count: p_count,
         e_core_count: e_count,
         package_count: 1,
-        smt_enabled: feature_info.has_hyperthreading(),
+        smt_enabled: feature_info.has_htt(),
     })
 }
 

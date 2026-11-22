@@ -18,7 +18,7 @@ tokio-rustls = { workspace = true, optional = true }
 bitcoin = { workspace = true }
 async-trait = { workspace = true }
 rand = { workspace = true }
-webpki-roots = { version = "0.25", optional = true }
+webpki-roots = { version = "0.26", optional = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
