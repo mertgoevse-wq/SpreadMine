@@ -74,6 +74,7 @@ wallet.dat
 *.pem
 *.key
 *.crt
+firmware_backup/
 
 # Temporary files
 tmp/
