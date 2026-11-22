@@ -10,7 +10,7 @@ use spreadmine_engine::target::Target;
 use spreadmine_optimization::topology::detect_topology;
 use spreadmine_stratum::client::StratumEvent;
 use spreadmine_stratum::protocol::MiningNotify;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -64,6 +64,7 @@ struct ActiveWork {
     extranonce2: String,
     ntime: String,
     work: WorkUnit,
+    nonce_counter: Arc<AtomicU64>,
 }
 
 /// Compute double SHA-256 of arbitrary byte slice.
@@ -144,7 +145,7 @@ pub fn reconstruct_stratum_header(
     }
     // Stratum V1 encodes prevhash as 8 big-endian 32-bit words over wire little-endian order;
     // swap bytes within each 4-byte word to recover the block header's wire prevhash.
-    for chunk in prev_bytes.chunks_exact_mut(4) {
+    for chunk in prev_bytes.as_chunks_mut::<4>().0 {
         chunk.reverse();
     }
 
@@ -172,7 +173,6 @@ pub struct MiningCoordinator {
     config: CoordinatorConfig,
     state: DashboardState,
     running: Arc<AtomicBool>,
-    nonce_counter: Arc<AtomicU32>,
     active_work: Arc<RwLock<Option<ActiveWork>>>,
     thread_hashes: Arc<Vec<AtomicU64>>,
     prev_thread_hashes: Vec<u64>,
@@ -244,7 +244,6 @@ impl MiningCoordinator {
             config,
             state,
             running: Arc::new(AtomicBool::new(false)),
-            nonce_counter: Arc::new(AtomicU32::new(0)),
             active_work: Arc::new(RwLock::new(None)),
             found_shares: Arc::new(Mutex::new(Vec::new())),
             best_diff_bits: Arc::new(AtomicU64::new(0.0f64.to_bits())),
@@ -319,14 +318,15 @@ impl MiningCoordinator {
         ntime: String,
     ) {
         self.state.current_job_id = job_id.clone();
-        self.nonce_counter.store(0, Ordering::SeqCst);
         let mut w = self.active_work.write().unwrap();
         *w = Some(ActiveWork {
             job_id,
             extranonce2,
             ntime,
             work,
+            nonce_counter: Arc::new(AtomicU64::new(0)),
         });
+        self.found_shares.lock().unwrap().clear();
     }
 
     /// Build a `WorkUnit` and fresh `extranonce2` from the current `notify`, `extranonce1`,
@@ -374,11 +374,10 @@ impl MiningCoordinator {
         }
 
         self.running.store(true, Ordering::SeqCst);
-        let chunk_size = self.config.chunk_size;
+        let chunk_size = self.config.chunk_size.max(1);
 
         for thread_id in 0..self.config.num_threads {
             let running = Arc::clone(&self.running);
-            let nonce_counter = Arc::clone(&self.nonce_counter);
             let active_work = Arc::clone(&self.active_work);
             let thread_hashes = Arc::clone(&self.thread_hashes);
             let found_shares = Arc::clone(&self.found_shares);
@@ -398,9 +397,35 @@ impl MiningCoordinator {
                         continue;
                     };
 
-                    let start_nonce = nonce_counter.fetch_add(chunk_size, Ordering::Relaxed);
-                    let result = engine.scan(&active.work, start_nonce, chunk_size);
-                    thread_hashes[thread_id].fetch_add(chunk_size as u64, Ordering::Relaxed);
+                    // Each immutable work generation owns its nonce allocator.
+                    // Exhaustion never wraps into already scanned nonces.
+                    let limit = 1u64 << 32;
+                    let allocation = active.nonce_counter.try_update(
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                        |next| {
+                            (next < limit)
+                                .then(|| next.saturating_add(chunk_size as u64).min(limit))
+                        },
+                    );
+                    let Ok(start_nonce) = allocation else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let count = (limit - start_nonce).min(chunk_size as u64) as u32;
+                    let result = engine.scan(&active.work, start_nonce as u32, count);
+                    let computed = result
+                        .as_ref()
+                        .map(|res| res.hashes_computed)
+                        .unwrap_or(count as u64);
+                    thread_hashes[thread_id].fetch_add(computed, Ordering::Relaxed);
+                    // Do not enqueue a result after a clean job/session transition.
+                    let guard = active_work.read().unwrap();
+                    if !guard.as_ref().is_some_and(|current| {
+                        Arc::ptr_eq(&current.nonce_counter, &active.nonce_counter)
+                    }) {
+                        continue;
+                    }
 
                     if let Some(res) = result {
                         let diff = hash_difficulty(&res.hash);
@@ -459,7 +484,13 @@ impl MiningCoordinator {
         }
 
         // Roll extranonce2 automatically if 32-bit nonce space nears wraparound.
-        if self.current_notify.is_some() && self.nonce_counter.load(Ordering::Relaxed) > 0xF000_0000 {
+        let exhausted = self
+            .active_work
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|work| work.nonce_counter.load(Ordering::Relaxed) >= (1u64 << 32));
+        if self.current_notify.is_some() && exhausted {
             self.apply_current_notify();
         }
 
@@ -507,7 +538,15 @@ impl MiningCoordinator {
             }
             StratumEvent::Disconnected(reason) => {
                 self.state.stratum_connected = false;
-                self.state.push_log(format!("Verbindung getrennt: {}", reason));
+                self.current_notify = None;
+                *self.active_work.write().unwrap() = None;
+                self.found_shares.lock().unwrap().clear();
+                self.extranonce1.clear();
+                self.extranonce2_counter = 0;
+                self.state.current_job_id.clear();
+                self.state.current_hashrate = 0.0;
+                self.state
+                    .push_log(format!("Verbindung getrennt: {}", reason));
             }
             StratumEvent::ShareAccepted { job_id, nonce } => {
                 self.state.shares_accepted += 1;
@@ -545,5 +584,47 @@ impl MiningCoordinator {
 impl Drop for MiningCoordinator {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod correctness_tests {
+    use super::*;
+
+    #[test]
+    fn count_only_hashes_actually_scanned_and_clear_disconnected_work() {
+        let mut coordinator = MiningCoordinator::new(CoordinatorConfig {
+            num_threads: 1,
+            chunk_size: 1000,
+            ..Default::default()
+        });
+        coordinator.set_work(
+            WorkUnit::new(&[0; 80], Target::from_bytes([255; 32])),
+            "job".into(),
+        );
+        let started = std::time::Instant::now();
+        coordinator.start();
+        // Worker scheduling can take longer than a fixed sleep under a busy
+        // workspace build. Wait for the actual result with a bounded deadline.
+        while coordinator.found_shares.lock().unwrap().is_empty()
+            && started.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        coordinator.stop();
+        coordinator.update_metrics(started.elapsed().as_secs_f64());
+        let shares = coordinator.drain_found_shares();
+        assert!(
+            !shares.is_empty(),
+            "worker produced no share within five seconds"
+        );
+        assert_eq!(
+            coordinator.dashboard_state().total_hashes,
+            shares.len() as u64
+        );
+        coordinator.handle_stratum_event(StratumEvent::Disconnected("offline".into()));
+        assert!(coordinator.active_work.read().unwrap().is_none());
+        assert!(coordinator.current_notify.is_none());
+        assert!(coordinator.drain_found_shares().is_empty());
     }
 }

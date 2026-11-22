@@ -95,8 +95,7 @@ fn test_stratum_header_reconstruction_word_swap_and_merkle() {
     let notify = MiningNotify {
         job_id: "job_vec_1".to_string(),
         // 8 words of 4 bytes each
-        prev_hash: "00112233445566778899aabbccddeeff0123456789abcdef00000000ffffffff"
-            .to_string(),
+        prev_hash: "00112233445566778899aabbccddeeff0123456789abcdef00000000ffffffff".to_string(),
         coinbase1: "010000000100".to_string(),
         coinbase2: "ffffffff".to_string(),
         merkle_branch: vec![

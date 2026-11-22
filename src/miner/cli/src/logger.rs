@@ -326,7 +326,12 @@ mod tests {
         let status_raw = fs::read_to_string(dir.join(STATUS_FILENAME)).unwrap();
         let status_json: serde_json::Value = serde_json::from_str(&status_raw).unwrap();
         assert_eq!(status_json["dashboard"]["shares_accepted"], 3);
-        assert!(status_json["earnings"]["daily_projection_sats"].as_f64().unwrap() > 0.0);
+        assert!(
+            status_json["earnings"]["daily_projection_sats"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
 
         // Session 2: restarts and accumulates on top of Session 1
         {

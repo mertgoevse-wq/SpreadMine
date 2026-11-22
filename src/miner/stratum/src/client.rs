@@ -57,7 +57,9 @@ impl AsyncWrite for StratumStream {
         match &mut *self {
             StratumStream::Plain(s) => AsyncWrite::poll_write(std::pin::Pin::new(s), cx, buf),
             #[cfg(feature = "tls")]
-            StratumStream::Tls(s) => AsyncWrite::poll_write(std::pin::Pin::new(s.as_mut()), cx, buf),
+            StratumStream::Tls(s) => {
+                AsyncWrite::poll_write(std::pin::Pin::new(s.as_mut()), cx, buf)
+            }
         }
     }
 
@@ -144,7 +146,10 @@ impl Drop for AbortOnDrop {
 pub(crate) async fn connect_tcp_ipv4_first(addr: &str) -> Result<TcpStream> {
     let mut addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
     if addrs.is_empty() {
-        return Err(anyhow::anyhow!("DNS lookup returned no addresses for {}", addr));
+        return Err(anyhow::anyhow!(
+            "DNS lookup returned no addresses for {}",
+            addr
+        ));
     }
 
     addrs.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
@@ -314,15 +319,13 @@ impl StratumClient {
             });
             return Err(anyhow::anyhow!("Share rejected: {}", err.message));
         }
-        if let Some(result) = response.result {
-            if !result {
-                self.emit_event(StratumEvent::ShareRejected {
-                    job_id,
-                    nonce,
-                    reason: "Share rejected by pool".to_string(),
-                });
-                return Err(anyhow::anyhow!("Share rejected by pool"));
-            }
+        if response.result != Some(true) {
+            self.emit_event(StratumEvent::ShareRejected {
+                job_id,
+                nonce,
+                reason: "Pool did not explicitly accept share".to_string(),
+            });
+            return Err(anyhow::anyhow!("Pool did not explicitly accept share"));
         }
         self.emit_event(StratumEvent::ShareAccepted { job_id, nonce });
         Ok(())
@@ -536,7 +539,8 @@ impl StratumClient {
                                     if let Some(diff) = parsed {
                                         info!("Difficulty set to: {}", diff);
                                         *difficulty_state.lock().await = Some(diff);
-                                        let _ = event_tx.send(StratumEvent::DifficultyChanged(diff));
+                                        let _ =
+                                            event_tx.send(StratumEvent::DifficultyChanged(diff));
                                     }
                                 }
                             }
@@ -609,16 +613,21 @@ impl StratumClient {
         };
 
         let response: StratumResponse<SubscribeResult> = self
-            .send_request("mining.subscribe", &subscribe, request_id, cfg.read_timeout_secs)
+            .send_request(
+                "mining.subscribe",
+                &subscribe,
+                request_id,
+                cfg.read_timeout_secs,
+            )
             .await?;
 
         if let Some(err) = response.error {
             return Err(anyhow::anyhow!("Subscribe failed: {}", err.message));
         }
 
-        let result = response
-            .result
-            .ok_or_else(|| anyhow::anyhow!("Subscribe response contained neither result nor error"))?;
+        let result = response.result.ok_or_else(|| {
+            anyhow::anyhow!("Subscribe response contained neither result nor error")
+        })?;
 
         let extranonce1 = result.extranonce1.clone();
         let extranonce2_size = result.extranonce2_size;
@@ -667,7 +676,12 @@ impl StratumClient {
         };
 
         let response: StratumResponse<bool> = self
-            .send_request("mining.authorize", &authorize, request_id, cfg.read_timeout_secs)
+            .send_request(
+                "mining.authorize",
+                &authorize,
+                request_id,
+                cfg.read_timeout_secs,
+            )
             .await?;
 
         if let Some(err) = response.error {
@@ -712,7 +726,9 @@ impl StratumClient {
 
         {
             let writer = self.writer_tx.lock().await;
-            let tx = writer.as_ref().ok_or_else(|| anyhow::anyhow!("Not connected"))?;
+            let tx = writer
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Not connected"))?;
             tx.send(request_str)
                 .map_err(|_| anyhow::anyhow!("Writer channel closed"))?;
         }
@@ -721,7 +737,9 @@ impl StratumClient {
             Ok(Ok(val)) => val,
             Ok(Err(_)) => {
                 self.pending_requests.lock().await.remove(&id);
-                return Err(anyhow::anyhow!("Response channel closed before receiving response"));
+                return Err(anyhow::anyhow!(
+                    "Response channel closed before receiving response"
+                ));
             }
             Err(_) => {
                 self.pending_requests.lock().await.remove(&id);
@@ -743,6 +761,41 @@ impl StratumClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn null_share_response_is_not_accepted() {
+        let (client, mut events) = StratumClient::new(StratumClientConfig::default());
+        let client = Arc::new(client);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *client.writer_tx.lock().await = Some(tx);
+        let responder = Arc::clone(&client);
+        let response = tokio::spawn(async move {
+            let request: serde_json::Value =
+                serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+            let id = request["id"].as_u64().unwrap();
+            responder
+                .pending_requests
+                .lock()
+                .await
+                .remove(&id)
+                .unwrap()
+                .send(serde_json::json!({"id": id, "result": null, "error": null}))
+                .unwrap();
+        });
+        assert!(client
+            .submit_share(
+                "job".into(),
+                "00000000".into(),
+                "00000000".into(),
+                "00000000".into()
+            )
+            .await
+            .is_err());
+        response.await.unwrap();
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, StratumEvent::ShareAccepted { .. }));
+        }
+    }
 
     #[test]
     fn test_config_default() {
@@ -798,7 +851,8 @@ mod tests {
                                 let diff_num = "{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[0.001]}\n";
                                 let diff_str = "{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[\"0.25\"]}\n";
                                 let notify = "{\"id\":null,\"method\":\"mining.notify\",\"params\":[\"j1\",\"0000\",\"0100\",\"ffff\",[],\"20000000\",\"1d00ffff\",\"65432100\",true]}\n";
-                                let auth_resp = format!("{{\"id\":{},\"result\":true,\"error\":null}}\n", id);
+                                let auth_resp =
+                                    format!("{{\"id\":{},\"result\":true,\"error\":null}}\n", id);
                                 let _ = w.write_all(diff_num.as_bytes()).await;
                                 let _ = w.write_all(diff_str.as_bytes()).await;
                                 let _ = w.write_all(notify.as_bytes()).await;
@@ -832,7 +886,8 @@ mod tests {
                                 let _ = w.flush().await;
                             }
                             "mining.authorize" => {
-                                let auth_resp = format!("{{\"id\":{},\"result\":true,\"error\":null}}\n", id);
+                                let auth_resp =
+                                    format!("{{\"id\":{},\"result\":true,\"error\":null}}\n", id);
                                 let _ = w.write_all(auth_resp.as_bytes()).await;
                                 let _ = w.flush().await;
                             }

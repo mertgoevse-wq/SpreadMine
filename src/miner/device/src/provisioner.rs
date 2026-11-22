@@ -426,10 +426,9 @@ mod tests {
         ) as usize;
         assert_eq!(stored_len, expected_len);
 
-        let stored_json = std::str::from_utf8(
-            &sector[SPIFFS_DATA_OFFSET..SPIFFS_DATA_OFFSET + expected_len],
-        )
-        .expect("JSON slice should be valid UTF-8");
+        let stored_json =
+            std::str::from_utf8(&sector[SPIFFS_DATA_OFFSET..SPIFFS_DATA_OFFSET + expected_len])
+                .expect("JSON slice should be valid UTF-8");
         assert_eq!(stored_json, expected_json);
 
         // Verify remaining bytes up to 0x400 are 0xFF padded
@@ -444,7 +443,8 @@ mod tests {
         dirty_template[SPIFFS_DATA_OFFSET..SPIFFS_PAGE_END].fill(b'A');
 
         let cfg = NerdMinerConfig::default();
-        let sector = build_spiffs_sector(&cfg, &dirty_template).expect("Should overwrite dirty page");
+        let sector =
+            build_spiffs_sector(&cfg, &dirty_template).expect("Should overwrite dirty page");
         let expected_len = cfg.to_spiffs_json().unwrap().len();
 
         assert!(sector[SPIFFS_DATA_OFFSET + expected_len..SPIFFS_PAGE_END]

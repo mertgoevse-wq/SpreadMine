@@ -1,7 +1,12 @@
 //! Stratum V1 Server Implementation
 //!
-//! Handles worker connections, job distribution, share validation,
-//! difficulty adjustment, and worker management.
+//! Handles worker connections, job distribution, and proof validation with
+//! fixed session difficulty. Vardiff needs per-job targets and interval stats.
+//!
+//! Network-target hits are candidates only. TemplateProvider lacks the full
+//! transactions needed to assemble and publish a Bitcoin block. Production
+//! miners should submit to an upstream pool rather than rely on this server
+//! for actual block publication.
 
 use crate::protocol::{
     MiningAuthorize, MiningNotify, MiningSubmit, MiningSubscribe, StratumError, StratumResponse,
@@ -9,10 +14,10 @@ use crate::protocol::{
 };
 use anyhow::Result;
 use bitcoin::blockdata::block::Header;
-use bitcoin::hashes::Hash;
+use bitcoin::hashes::{sha256d, Hash};
 use bitcoin::{BlockHash, CompactTarget, Target};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -145,6 +150,8 @@ pub enum StratumServerEvent {
     Error(String),
 }
 
+type SubmittedShareKey = (u64, String, String, u32, u32);
+
 /// Stratum V1 server
 pub struct StratumServer {
     config: StratumServerConfig,
@@ -153,6 +160,7 @@ pub struct StratumServer {
     worker_senders: Arc<RwLock<HashMap<u64, mpsc::UnboundedSender<String>>>>,
     jobs: Arc<RwLock<HashMap<String, MiningJob>>>,
     current_job: Arc<RwLock<Option<MiningJob>>>,
+    submitted_shares: Arc<Mutex<HashSet<SubmittedShareKey>>>,
     next_worker_id: AtomicU64,
     // next_job_id is reserved for future use when job IDs are generated server-side
     _next_job_id: AtomicU64,
@@ -199,6 +207,7 @@ impl StratumServer {
             worker_senders: Arc::new(RwLock::new(HashMap::new())),
             jobs: Arc::new(RwLock::new(HashMap::new())),
             current_job: Arc::new(RwLock::new(None)),
+            submitted_shares: Arc::new(Mutex::new(HashSet::new())),
             next_worker_id: AtomicU64::new(1),
             _next_job_id: AtomicU64::new(1),
             running: Arc::new(AtomicBool::new(false)),
@@ -237,7 +246,6 @@ impl StratumServer {
 
         // Start background tasks
         let job_broadcaster = self.start_job_broadcaster();
-        let diff_adjuster = self.start_difficulty_adjuster();
         let ping_sender = self.start_ping_sender();
 
         // Accept connections
@@ -270,7 +278,6 @@ impl StratumServer {
 
         // Cancel background tasks
         job_broadcaster.abort();
-        diff_adjuster.abort();
         ping_sender.abort();
 
         Ok(())
@@ -295,7 +302,12 @@ impl StratumServer {
     /// Set current mining job
     pub async fn set_job(&self, job: MiningJob) {
         *self.current_job.write().await = Some(job.clone());
-        self.jobs.write().await.insert(job.job_id.clone(), job);
+        let mut jobs = self.jobs.write().await;
+        if job.clean_jobs {
+            jobs.clear();
+            self.submitted_shares.lock().await.clear();
+        }
+        jobs.insert(job.job_id.clone(), job);
     }
 
     /// Broadcast job to all workers
@@ -457,12 +469,20 @@ impl StratumServer {
                     .as_ref()
                     .and_then(|p| p.as_array())
                     .and_then(|a| a.first())
-                    .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .and_then(|v| {
+                        v.as_f64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
                 {
-                    let clamped = diff.clamp(self.config.min_difficulty, self.config.max_difficulty);
+                    let clamped =
+                        diff.clamp(self.config.min_difficulty, self.config.max_difficulty);
                     let mut workers = self.workers.write().await;
                     if let Some(w) = workers.get_mut(&worker_id) {
-                        w.difficulty = clamped;
+                        // Fixed session difficulty until per-job snapshots and
+                        // measured vardiff intervals are implemented.
+                        if !w.authorized && diff.is_finite() && diff > 0.0 {
+                            w.difficulty = clamped;
+                        }
                     }
                 }
                 self.send_result(tx, id, true).await?;
@@ -548,6 +568,16 @@ impl StratumServer {
             worker_id,
             name: worker_name,
         });
+
+        let difficulty = self
+            .workers
+            .read()
+            .await
+            .get(&worker_id)
+            .ok_or_else(|| anyhow::anyhow!("Worker not found"))?
+            .difficulty;
+        tx.send(serde_json::json!({"id": null, "method": "mining.set_difficulty", "params": [difficulty]}).to_string())
+            .map_err(|_| anyhow::anyhow!("Worker channel closed"))?;
 
         // Send current job if available
         let current_job = self.current_job.read().await.clone();
@@ -635,73 +665,106 @@ impl StratumServer {
             });
         };
 
-        // Get worker difficulty
-        let _difficulty = {
-            let workers = self.workers.read().await;
-            workers.get(&worker_id).map(|w| w.difficulty).unwrap_or(1.0)
+        let reject = |reason: &str| ShareResult {
+            valid: false,
+            block_hash: None,
+            reason: Some(reason.to_string()),
         };
-
-        // Parse submit values
-        let _ntime =
-            u32::from_str_radix(&submit.ntime, 16).map_err(|_| anyhow::anyhow!("Invalid ntime"))?;
-        let _nonce =
-            u32::from_str_radix(&submit.nonce, 16).map_err(|_| anyhow::anyhow!("Invalid nonce"))?;
-
-        // For a proper implementation, we would reconstruct the block header
-        // and verify the hash meets the target. This is a simplified version.
-        // In reality, you'd need the full coinbase, merkle root, etc.
-
-        // Check if hash meets difficulty target
-        // This is a placeholder - real implementation would:
-        // 1. Reconstruct block header from job + submit data
-        // 2. Calculate hash
-        // 3. Compare against target
-
-        // For now, simulate validation
-        let target = job.target;
-        // Simulated hash check - in reality, compute actual hash
-        let meets_target = true; // Placeholder
-
-        if meets_target {
-            // Check if it meets network difficulty (block candidate)
-            // Use target as u256 for comparison
-            let _network_target = target.to_compact_lossy();
-            // If share meets network target, it's a block
-            let is_block = false; // Placeholder
-
-            if is_block {
-                // Reconstruct block header for submission
-                let block_hash = BlockHash::from_slice(&[0u8; 32])
-                    .map_err(|e| anyhow::anyhow!("BlockHash error: {}", e))?;
-                Ok(ShareResult {
-                    valid: true,
-                    block_hash: Some(block_hash),
-                    reason: None,
-                })
-            } else {
-                Ok(ShareResult {
-                    valid: true,
-                    block_hash: None,
-                    reason: None,
-                })
-            }
-        } else {
-            Ok(ShareResult {
-                valid: false,
-                block_hash: None,
-                reason: Some("Below target".to_string()),
-            })
+        let Some(worker) = self.workers.read().await.get(&worker_id).cloned() else {
+            return Ok(reject("Unknown worker"));
+        };
+        if !worker.authorized || !worker.subscribed || worker.name != submit.worker {
+            return Ok(reject("Worker is not authorized and subscribed"));
         }
+        if !worker.difficulty.is_finite() || worker.difficulty <= 0.0 {
+            return Ok(reject("Invalid worker difficulty"));
+        }
+        if submit.extranonce2.len() != 8 || submit.ntime.len() != 8 || submit.nonce.len() != 8 {
+            return Ok(reject("Invalid share field length"));
+        }
+        let (Ok(ntime), Ok(nonce)) = (
+            u32::from_str_radix(&submit.ntime, 16),
+            u32::from_str_radix(&submit.nonce, 16),
+        ) else {
+            return Ok(reject("Invalid ntime or nonce"));
+        };
+        if ntime < job.ntime || ntime > job.ntime.saturating_add(7200) {
+            return Ok(reject("ntime outside job window"));
+        }
+        let Ok(coinbase) = hex::decode(format!(
+            "{}{}{}{}",
+            job.coinbase1, worker.extranonce1, submit.extranonce2, job.coinbase2
+        )) else {
+            return Ok(reject("Invalid coinbase hex"));
+        };
+        if coinbase.is_empty() {
+            return Ok(reject("Empty coinbase"));
+        }
+        let mut merkle_root = sha256d::Hash::hash(&coinbase).to_byte_array();
+        for branch in &job.merkle_branch {
+            let mut combined = [0u8; 64];
+            combined[..32].copy_from_slice(&merkle_root);
+            combined[32..].copy_from_slice(branch.as_byte_array());
+            merkle_root = sha256d::Hash::hash(&combined).to_byte_array();
+        }
+        let header = Header {
+            version: bitcoin::block::Version::from_consensus(job.version as i32),
+            prev_blockhash: job.prev_hash,
+            merkle_root: bitcoin::TxMerkleNode::from_byte_array(merkle_root),
+            time: ntime,
+            bits: job.nbits,
+            nonce,
+        };
+        let block_hash = header.block_hash();
+        let target = spreadmine_engine::target::Target::from_difficulty(worker.difficulty);
+        let share_target = Target::from_be_bytes(target.bytes);
+        if !share_target.is_met_by(block_hash) {
+            return Ok(reject("Below share target"));
+        }
+        let key = (
+            worker_id,
+            submit.job_id.clone(),
+            submit.extranonce2.to_ascii_lowercase(),
+            ntime,
+            nonce,
+        );
+        // Hold the job map through credit, so clean_jobs cannot invalidate
+        // a proof between the freshness check and deduplication.
+        let jobs = self.jobs.read().await;
+        if !jobs.contains_key(&submit.job_id) {
+            return Ok(reject("Stale job"));
+        }
+        if !self.submitted_shares.lock().await.insert(key) {
+            return Ok(reject("Duplicate share"));
+        }
+        // A network-target hit is a candidate only. Full block assembly and
+        // submitblock require a provider that holds the template transactions.
+        let network_target = Target::from_compact(job.nbits);
+        Ok(ShareResult {
+            valid: true,
+            block_hash: network_target.is_met_by(block_hash).then_some(block_hash),
+            reason: None,
+        })
     }
 
     /// Send job notification to worker
     pub async fn send_job_notification(&self, worker_id: u64, job: &MiningJob) -> Result<()> {
         let notify = MiningNotify {
             job_id: job.job_id.clone(),
-            prev_hash: job.prev_hash.to_string(),
+            prev_hash: {
+                let mut bytes = job.prev_hash.to_byte_array();
+                for word in bytes.as_chunks_mut::<4>().0 {
+                    word.reverse();
+                }
+                hex::encode(bytes)
+            },
             coinbase1: job.coinbase1.clone(),
             coinbase2: job.coinbase2.clone(),
-            merkle_branch: job.merkle_branch.iter().map(|h| h.to_string()).collect(),
+            merkle_branch: job
+                .merkle_branch
+                .iter()
+                .map(|h| hex::encode(h.as_byte_array()))
+                .collect(),
             version: format!("{:08x}", job.version),
             nbits: format!("{:08x}", job.nbits.to_consensus()),
             ntime: format!("{:08x}", job.ntime),
@@ -710,7 +773,8 @@ impl StratumServer {
         let msg = serde_json::json!({
             "id": serde_json::Value::Null,
             "method": "mining.notify",
-            "params": notify,
+            "params": [notify.job_id, notify.prev_hash, notify.coinbase1, notify.coinbase2,
+                notify.merkle_branch, notify.version, notify.nbits, notify.ntime, notify.clean_jobs],
         });
         let json_str = serde_json::to_string(&msg)?;
         let senders = self.worker_senders.read().await;
@@ -782,22 +846,6 @@ impl StratumServer {
         })
     }
 
-    /// Start difficulty adjuster background task
-    fn start_difficulty_adjuster(&self) -> tokio::task::JoinHandle<()> {
-        let server = self.clone_for_background();
-        let adjust_interval = Duration::from_secs(self.config.diff_adjust_interval);
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(adjust_interval);
-            loop {
-                ticker.tick().await;
-                if !server.running.load(Ordering::Relaxed) {
-                    break;
-                }
-                server.adjust_difficulties().await;
-            }
-        })
-    }
-
     /// Start ping sender background task
     fn start_ping_sender(&self) -> tokio::task::JoinHandle<()> {
         let server = self.clone_for_background();
@@ -812,37 +860,6 @@ impl StratumServer {
                 server.send_pings().await;
             }
         })
-    }
-
-    /// Adjust worker difficulties based on share rate
-    async fn adjust_difficulties(&self) {
-        let mut workers = self.workers.write().await;
-        for worker in workers.values_mut() {
-            if worker.authorized {
-                if let Some(last_share) = worker.last_share {
-                    let elapsed = last_share.elapsed().as_secs_f64();
-                    let share_rate = worker.valid_shares as f64 / elapsed.max(1.0);
-                    let target_rate = self.config.target_shares_per_interval as f64
-                        / self.config.diff_adjust_interval as f64;
-
-                    if share_rate > 0.0 {
-                        let ratio = target_rate / share_rate;
-                        let new_diff = (worker.difficulty * ratio)
-                            .clamp(self.config.min_difficulty, self.config.max_difficulty);
-
-                        if (new_diff - worker.difficulty).abs() / worker.difficulty > 0.1 {
-                            let old_diff = worker.difficulty;
-                            worker.difficulty = new_diff;
-                            self.emit_event(StratumServerEvent::DifficultyAdjusted {
-                                worker_id: worker.id,
-                                old_diff,
-                                new_diff,
-                            });
-                        }
-                    }
-                }
-            }
-        }
     }
 
     /// Send ping to all workers
@@ -870,6 +887,7 @@ impl StratumServer {
             worker_senders: self.worker_senders.clone(),
             jobs: self.jobs.clone(),
             current_job: self.current_job.clone(),
+            submitted_shares: self.submitted_shares.clone(),
             next_worker_id: AtomicU64::new(0), // Not used in worker handler
             _next_job_id: AtomicU64::new(0),   // Not used in worker handler
             running: self.running.clone(),
@@ -894,6 +912,7 @@ impl Clone for StratumServer {
             worker_senders: self.worker_senders.clone(),
             jobs: self.jobs.clone(),
             current_job: self.current_job.clone(),
+            submitted_shares: self.submitted_shares.clone(),
             next_worker_id: AtomicU64::new(0),
             _next_job_id: AtomicU64::new(0),
             running: self.running.clone(),
@@ -906,6 +925,115 @@ impl Clone for StratumServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn validates_bitcoin_genesis_proof_against_real_network_target() {
+        let genesis = bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Bitcoin);
+        let coinbase = bitcoin::consensus::serialize(&genesis.txdata[0]);
+        let (server, _) = StratumServer::new(StratumServerConfig::default());
+        server.workers.write().await.insert(
+            1,
+            Worker {
+                id: 1,
+                name: "genesis".into(),
+                address: "127.0.0.1:1234".parse().unwrap(),
+                authorized: true,
+                subscribed: true,
+                extranonce1: String::new(),
+                difficulty: 1.0,
+                last_share: None,
+                valid_shares: 0,
+                invalid_shares: 0,
+                connected_at: Instant::now(),
+            },
+        );
+        server
+            .set_job(MiningJob {
+                job_id: "genesis".into(),
+                prev_hash: genesis.header.prev_blockhash,
+                coinbase1: hex::encode(&coinbase[..coinbase.len() - 4]),
+                coinbase2: String::new(),
+                merkle_branch: vec![],
+                version: genesis.header.version.to_consensus() as u32,
+                nbits: genesis.header.bits,
+                ntime: genesis.header.time,
+                clean_jobs: true,
+                target: Target::from_compact(genesis.header.bits),
+                created_at: Instant::now(),
+            })
+            .await;
+        let result = server
+            .validate_share(
+                1,
+                &MiningSubmit {
+                    worker: "genesis".into(),
+                    job_id: "genesis".into(),
+                    extranonce2: hex::encode(&coinbase[coinbase.len() - 4..]),
+                    ntime: format!("{:08x}", genesis.header.time),
+                    nonce: format!("{:08x}", genesis.header.nonce),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(result.valid);
+        assert_eq!(result.block_hash, Some(genesis.block_hash()));
+    }
+
+    #[tokio::test]
+    async fn rejects_unproven_unauthorized_and_duplicate_shares() {
+        let (server, _) = StratumServer::new(StratumServerConfig::default());
+        let mut worker = Worker {
+            id: 1,
+            name: "worker".into(),
+            address: "127.0.0.1:1234".parse().unwrap(),
+            authorized: true,
+            subscribed: true,
+            extranonce1: "00000001".into(),
+            difficulty: 1.0,
+            last_share: None,
+            valid_shares: 0,
+            invalid_shares: 0,
+            connected_at: Instant::now(),
+        };
+        server.workers.write().await.insert(1, worker.clone());
+        server
+            .set_job(MiningJob {
+                job_id: "proof".into(),
+                prev_hash: BlockHash::all_zeros(),
+                coinbase1: "01000000".into(),
+                coinbase2: "ffffffff".into(),
+                merkle_branch: vec![],
+                version: 2,
+                nbits: CompactTarget::from_consensus(0x1d00ffff),
+                ntime: 1234567890,
+                clean_jobs: true,
+                target: Target::MAX,
+                created_at: Instant::now(),
+            })
+            .await;
+        let share = MiningSubmit {
+            worker: "worker".into(),
+            job_id: "proof".into(),
+            extranonce2: "00000000".into(),
+            ntime: "499602d2".into(),
+            nonce: "00000000".into(),
+        };
+        assert!(
+            !server.validate_share(1, &share).await.unwrap().valid,
+            "arbitrary hash cannot satisfy diff1"
+        );
+        worker.difficulty = 1e-12;
+        worker.authorized = false;
+        server.workers.write().await.insert(1, worker.clone());
+        assert!(!server.validate_share(1, &share).await.unwrap().valid);
+        worker.authorized = true;
+        server.workers.write().await.insert(1, worker);
+        assert!(server.validate_share(1, &share).await.unwrap().valid);
+        assert!(
+            !server.validate_share(1, &share).await.unwrap().valid,
+            "duplicate must not credit twice"
+        );
+    }
 
     #[test]
     fn test_server_config_default() {
@@ -966,7 +1094,7 @@ mod tests {
         let msg = rx.recv().await.expect("Expected notification message");
         let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
         assert_eq!(val["method"], "mining.notify");
-        assert_eq!(val["params"]["job_id"], "test_job_1");
+        assert_eq!(val["params"][0], "test_job_1");
     }
 
     #[tokio::test]
@@ -1012,6 +1140,6 @@ mod tests {
         let msg = rx.recv().await.expect("Expected broadcast message");
         let val: serde_json::Value = serde_json::from_str(&msg).unwrap();
         assert_eq!(val["method"], "mining.notify");
-        assert_eq!(val["params"]["job_id"], "broadcast_job_1");
+        assert_eq!(val["params"][0], "broadcast_job_1");
     }
 }

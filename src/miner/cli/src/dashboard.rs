@@ -35,6 +35,40 @@ pub enum ViewMode {
     Professional,
 }
 
+#[cfg(test)]
+mod evidence_tests {
+    use super::*;
+
+    #[test]
+    fn theoretical_work_does_not_claim_credit_or_profit() {
+        let mut state = DashboardState {
+            current_hashrate: 1_000_000.0,
+            ..Default::default()
+        };
+        state.accumulate_earnings(86_400.0);
+        let summary = serde_json::to_value(state.earnings_summary()).unwrap();
+        assert_eq!(summary["estimate_kind"], "theoretical_gross");
+        assert!(summary["daily_projection_sats"].as_f64().unwrap() > 0.0);
+        assert!(summary["pool_credit_sats"].is_null());
+        assert!(summary["paid_out_sats"].is_null());
+        assert!(summary["net_profit_eur"].is_null());
+    }
+
+    #[test]
+    fn pool_cpu_does_not_increase_solo_odds() {
+        let mut state = DashboardState {
+            current_hashrate: 1_000_000.0,
+            stratum_connected: true,
+            ..Default::default()
+        };
+        assert_eq!(state.calculate_solo_block_chance_annual(), 0.0);
+        state.mining_mode = MiningMode::Solo;
+        assert!(state.calculate_solo_block_chance_annual() > 0.0);
+        state.stratum_connected = false;
+        assert_eq!(state.calculate_solo_block_chance_annual(), 0.0);
+    }
+}
+
 /// Mining mode: Pool mining (shares submitted to pool) or Solo mining (lottery for full block).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MiningMode {
@@ -72,16 +106,16 @@ impl ClusterStrategy {
     pub fn description_de(&self) -> &'static str {
         match self {
             ClusterStrategy::HybridSplit => {
-                "Worker A sucht im Solo-Modus nach einem 3.125 BTC Block, Worker B & CPU liefern kontinuierliche Pool-Shares."
+                "Worker A sucht im Solo-Modus nach einem 3.125 BTC Block, Worker B und CPU erhalten das konfigurierte Pool-Ziel. Eine Auszahlung ist damit nicht nachgewiesen."
             }
             ClusterStrategy::BothSolo => {
                 "Alle Geräte (PC + beide ESP32-C3) schürfen im Solo-Lotterie-Modus auf volle 3.125 BTC Block-Chance."
             }
             ClusterStrategy::BothPool => {
-                "Alle Geräte arbeiten gemeinsam in einem regulären Mining-Pool mit maximaler Share-Kontinuität."
+                "Alle Geräte erhalten das Pool-Ziel. Vergütung und Zugang hängen vom Anbieter und Konto ab."
             }
             ClusterStrategy::AutoOptimal => {
-                "Automatische Strategie: Wählt anhand von Latenz, Autorisierung & Difficulty die optimalen Solo/Pool-Endpunkte."
+                "Automatische Endpunktwahl anhand von Erreichbarkeit, Autorisierung und Latenz. Kein Profitnachweis."
             }
         }
     }
@@ -125,6 +159,15 @@ impl fmt::Display for ClusterStrategy {
 /// Computed work, revenue, and solo odds metrics for the current cluster.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EarningsSummary {
+    /// Estimates describe theoretical gross work value, never a pool balance.
+    pub estimate_kind: &'static str,
+    pub pool_credit_sats: Option<f64>,
+    pub paid_out_sats: Option<f64>,
+    pub net_profit_eur: Option<f64>,
+    pub btc_price_eur_assumption: f64,
+    pub network_hashrate_ehs_assumption: f64,
+    pub assumptions_are_live: bool,
+    pub fees_and_power_included: bool,
     pub estimated_earnings_sats: u64,
     pub estimated_earnings_btc: f64,
     pub estimated_earnings_eur: f64,
@@ -273,7 +316,12 @@ fn format_board_tag(assigned_mode: &str, assigned_pool: &str, assigned_port: u16
     if assigned_pool.trim().is_empty() {
         format!("[NerdMiner v2 | {}]", mode)
     } else if assigned_port > 0 {
-        format!("[NerdMiner v2 | {} @ {}:{}]", mode, assigned_pool.trim(), assigned_port)
+        format!(
+            "[NerdMiner v2 | {} @ {}:{}]",
+            mode,
+            assigned_pool.trim(),
+            assigned_port
+        )
     } else {
         format!("[NerdMiner v2 | {} @ {}]", mode, assigned_pool.trim())
     }
@@ -301,9 +349,9 @@ impl DashboardState {
         self.cluster_strategy = strategy;
         self.mining_mode = match strategy {
             ClusterStrategy::BothSolo => MiningMode::Solo,
-            ClusterStrategy::BothPool | ClusterStrategy::HybridSplit | ClusterStrategy::AutoOptimal => {
-                MiningMode::Pool
-            }
+            ClusterStrategy::BothPool
+            | ClusterStrategy::HybridSplit
+            | ClusterStrategy::AutoOptimal => MiningMode::Pool,
         };
     }
 
@@ -319,7 +367,19 @@ impl DashboardState {
 
     /// Calculates the estimated annual probability (%) of mining a Bitcoin block in Solo mode.
     pub fn calculate_solo_block_chance_annual(&self) -> f64 {
-        let total_hs = self.total_cluster_hashrate_hs();
+        // A configured cluster strategy is not proof that every device mines Solo.
+        let mut total_hs = if self.mining_mode == MiningMode::Solo && self.stratum_connected {
+            self.current_hashrate.max(0.0)
+        } else {
+            0.0
+        };
+        if let Some(snap) = &self.esp32_snapshot {
+            for worker in [&snap.worker_a, &snap.worker_b].into_iter().flatten() {
+                if worker.connected && worker.assigned_mode.eq_ignore_ascii_case("solo") {
+                    total_hs += worker.stats.hashrate_khs.max(0.0) * 1_000.0;
+                }
+            }
+        }
         if total_hs <= 0.0 || self.network_hashrate_ehs <= 0.0 {
             return 0.0;
         }
@@ -357,6 +417,14 @@ impl DashboardState {
         let estimated_earnings_eur = estimated_earnings_btc * self.btc_price_eur;
 
         EarningsSummary {
+            estimate_kind: "theoretical_gross",
+            pool_credit_sats: None,
+            paid_out_sats: None,
+            net_profit_eur: None,
+            btc_price_eur_assumption: self.btc_price_eur,
+            network_hashrate_ehs_assumption: self.network_hashrate_ehs,
+            assumptions_are_live: false,
+            fees_and_power_included: false,
             estimated_earnings_sats: self.estimated_earnings_sats,
             estimated_earnings_btc,
             estimated_earnings_eur,
@@ -419,15 +487,21 @@ impl DashboardState {
         };
 
         let mode_str = match self.mining_mode {
-            MiningMode::Pool => "\x1B[1;36mPOOL-MINING (Gemeinschaftsschürfen - Regelmäßige Anteile)\x1B[0m",
+            MiningMode::Pool => {
+                "\x1B[1;36mPOOL-MINING (Gemeinschaftsschürfen - Regelmäßige Anteile)\x1B[0m"
+            }
             MiningMode::Solo => "\x1B[1;33mSOLO-MINING (Lotterie - 3.125 BTC Block-Chance)\x1B[0m",
         };
 
         let earnings = self.earnings_summary();
 
-        out.push_str("┌──────────────────────────────────────────────────────────────────────────────┐\n");
+        out.push_str(
+            "┌──────────────────────────────────────────────────────────────────────────────┐\n",
+        );
         out.push_str("│  \x1B[1;36mSpreadMine Bitcoin Miner\x1B[0m | \x1B[1;32m[EINFACHE ANSICHT - FÜR EINSTEIGER]\x1B[0m               │\n");
-        out.push_str("├──────────────────────────────────────────────────────────────────────────────┤\n");
+        out.push_str(
+            "├──────────────────────────────────────────────────────────────────────────────┤\n",
+        );
         out.push_str(&format!("│  Status: {:<67}│\n", status_str));
         out.push_str(&format!("│  Modus:  {:<67}│\n", mode_str));
         out.push_str(&format!(
@@ -444,7 +518,9 @@ impl DashboardState {
             self.cpu_tier,
             truncate_chars(&self.current_job_id, 32)
         ));
-        out.push_str("├──────────────────────────────────────────────────────────────────────────────┤\n");
+        out.push_str(
+            "├──────────────────────────────────────────────────────────────────────────────┤\n",
+        );
 
         // Key Performance Indicator Box
         let total_shares = self.shares_accepted + self.shares_rejected;
@@ -464,13 +540,15 @@ impl DashboardState {
             format_uptime(self.uptime_secs)
         ));
         out.push_str(&format!(
-            "│  * Ertrag: {} Sats ({:.8} BTC / {:.4} EUR) | EV: {:.4} EUR/J     │\n",
+            "│  * Theoretischer Bruttoertrag: {} Sats ({:.8} BTC / {:.4} EUR) | EV: {:.4} EUR/J     │\n",
             earnings.estimated_earnings_sats,
             earnings.estimated_earnings_btc,
             earnings.estimated_earnings_eur,
             earnings.solo_expected_value_eur_year
         ));
-        out.push_str("├──────────────────────────────────────────────────────────────────────────────┤\n");
+        out.push_str(
+            "├──────────────────────────────────────────────────────────────────────────────┤\n",
+        );
 
         // Connected Hardware
         out.push_str("│  \x1B[1mANGESCHLOSSENE HARDWARE (ESP32-C3 & PC-PROZESSOR):\x1B[0m                         │\n");
@@ -527,7 +605,9 @@ impl DashboardState {
             "│   * PC-Hauptprozessor: {} Threads aktiv ({})                          │\n",
             self.active_threads, self.cpu_tier
         ));
-        out.push_str("├──────────────────────────────────────────────────────────────────────────────┤\n");
+        out.push_str(
+            "├──────────────────────────────────────────────────────────────────────────────┤\n",
+        );
 
         // Easy Log Feed
         out.push_str("│  \x1B[1mLETZTE AKTIVITÄTEN:\x1B[0m                                                         │\n");
@@ -539,9 +619,15 @@ impl DashboardState {
         if term_logs.is_empty() {
             out.push_str("│   * Mining läuft stabil. Daten werden fortlaufend aktualisiert...            │\n");
         }
-        out.push_str("├──────────────────────────────────────────────────────────────────────────────┤\n");
-        out.push_str("│  STEUERUNG: [V] Ansicht wechseln (Einfach/Profi)  | [M] Modus (Pool/Solo)    │\n");
-        out.push_str("└──────────────────────────────────────────────────────────────────────────────┘\n");
+        out.push_str(
+            "├──────────────────────────────────────────────────────────────────────────────┤\n",
+        );
+        out.push_str(
+            "│  STEUERUNG: [V] Ansicht wechseln (Einfach/Profi)  | [M] Modus (Pool/Solo)    │\n",
+        );
+        out.push_str(
+            "└──────────────────────────────────────────────────────────────────────────────┘\n",
+        );
 
         out
     }
@@ -563,9 +649,13 @@ impl DashboardState {
 
         let earnings = self.earnings_summary();
 
-        out.push_str("┌──────────────────────────────────────────────────────────────────────────────┐\n");
+        out.push_str(
+            "┌──────────────────────────────────────────────────────────────────────────────┐\n",
+        );
         out.push_str("│  \x1B[1;36mSpreadMine Bitcoin Miner v0.1.0\x1B[0m - \x1B[1;35m[PROFI-ANSICHT - DETAILMETRIKEN]\x1B[0m         │\n");
-        out.push_str("├──────────────────────────────────────────────────────────────────────────────┤\n");
+        out.push_str(
+            "├──────────────────────────────────────────────────────────────────────────────┤\n",
+        );
 
         out.push_str(&format!(
             "│  CPU Tier: \x1B[33m{:<14}\x1B[0m  Threads: \x1B[33m{:<3}\x1B[0m  Uptime: \x1B[33m{:<10}\x1B[0m  Stratum: {:<14}│\n",
@@ -590,7 +680,9 @@ impl DashboardState {
             truncate_chars(&self.active_solo_endpoint, 18),
             truncate_chars(&self.active_pool_endpoint, 14)
         ));
-        out.push_str("├──────────────────────────────────────────────────────────────────────────────┤\n");
+        out.push_str(
+            "├──────────────────────────────────────────────────────────────────────────────┤\n",
+        );
 
         // Hashrate, Difficulty & Economics
         out.push_str(&format!(
@@ -612,13 +704,15 @@ impl DashboardState {
             earnings.solo_block_chance_annual_pct
         ));
         out.push_str(&format!(
-            "│  Earnings: {} sats ({:.8} BTC / {:.4} EUR) | Daily: {:.4} sats/d  │\n",
+            "│  Theoretisch: {} sats ({:.8} BTC / {:.4} EUR) | Daily: {:.4} sats/d  │\n",
             earnings.estimated_earnings_sats,
             earnings.estimated_earnings_btc,
             earnings.estimated_earnings_eur,
             earnings.daily_projection_sats
         ));
-        out.push_str("├──────────────────────────────────────────────────────────────────────────────┤\n");
+        out.push_str(
+            "├──────────────────────────────────────────────────────────────────────────────┤\n",
+        );
 
         // Per-Thread Breakdown
         out.push_str("│  \x1B[1mThread Performance Breakdown:\x1B[0m                                               │\n");
@@ -645,7 +739,9 @@ impl DashboardState {
         if self.thread_metrics.is_empty() {
             out.push_str("│   (No active worker threads reported)                                        │\n");
         }
-        out.push_str("├──────────────────────────────────────────────────────────────────────────────┤\n");
+        out.push_str(
+            "├──────────────────────────────────────────────────────────────────────────────┤\n",
+        );
 
         // ESP32 Hardware Accelerators
         if let Some(ref snap) = self.esp32_snapshot {
@@ -707,9 +803,15 @@ impl DashboardState {
         if term_logs.is_empty() {
             out.push_str("│   * Initializing SpreadMine core mining subsystem...                         │\n");
         }
-        out.push_str("├──────────────────────────────────────────────────────────────────────────────┤\n");
-        out.push_str("│  SHORTCUTS: [V] Toggle Simple/Pro View  |  [M] Toggle Solo/Pool Mode         │\n");
-        out.push_str("└──────────────────────────────────────────────────────────────────────────────┘\n");
+        out.push_str(
+            "├──────────────────────────────────────────────────────────────────────────────┤\n",
+        );
+        out.push_str(
+            "│  SHORTCUTS: [V] Toggle Simple/Pro View  |  [M] Toggle Solo/Pool Mode         │\n",
+        );
+        out.push_str(
+            "└──────────────────────────────────────────────────────────────────────────────┘\n",
+        );
 
         out
     }

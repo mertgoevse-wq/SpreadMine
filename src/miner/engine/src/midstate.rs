@@ -194,8 +194,7 @@ mod tests {
         assert_ne!(midstate.state[0], 0);
         // Must NOT match finalized padded SHA-256 of 64 zero bytes
         assert_ne!(
-            midstate.state[0],
-            0xf5a5fd42,
+            midstate.state[0], 0xf5a5fd42,
             "Midstate must be raw 64-byte compression without padding"
         );
     }

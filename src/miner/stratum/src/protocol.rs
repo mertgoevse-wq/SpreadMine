@@ -36,7 +36,10 @@ impl<'de> Deserialize<'de> for MiningSubscribe {
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let user_agent = seq.next_element::<Option<String>>()?.flatten().unwrap_or_default();
+                let user_agent = seq
+                    .next_element::<Option<String>>()?
+                    .flatten()
+                    .unwrap_or_default();
                 let session_id = seq.next_element::<Option<String>>()?.flatten();
                 while seq.next_element::<de::IgnoredAny>()?.is_some() {}
                 Ok(MiningSubscribe {
@@ -99,7 +102,10 @@ impl<'de> Deserialize<'de> for MiningAuthorize {
                 let worker = seq
                     .next_element::<String>()?
                     .ok_or_else(|| de::Error::invalid_length(0, &self))?;
-                let password = seq.next_element::<Option<String>>()?.flatten().unwrap_or_default();
+                let password = seq
+                    .next_element::<Option<String>>()?
+                    .flatten()
+                    .unwrap_or_default();
                 while seq.next_element::<de::IgnoredAny>()?.is_some() {}
                 Ok(MiningAuthorize { worker, password })
             }
@@ -543,7 +549,10 @@ mod tests {
             worker: "addr.worker".to_string(),
             password: "x".to_string(),
         };
-        assert_eq!(serde_json::to_string(&auth).unwrap(), r#"["addr.worker","x"]"#);
+        assert_eq!(
+            serde_json::to_string(&auth).unwrap(),
+            r#"["addr.worker","x"]"#
+        );
 
         let submit = MiningSubmit {
             worker: "addr.worker".to_string(),
@@ -579,8 +588,7 @@ mod tests {
         assert_eq!(auth_obj.worker, "w2");
 
         // Submit from array & object
-        let submit_arr: MiningSubmit =
-            serde_json::from_str(r#"["w","j","e2","nt","no"]"#).unwrap();
+        let submit_arr: MiningSubmit = serde_json::from_str(r#"["w","j","e2","nt","no"]"#).unwrap();
         assert_eq!(submit_arr.nonce, "no");
         let submit_obj: MiningSubmit = serde_json::from_str(
             r#"{"worker":"w","job_id":"j","extranonce2":"e2","ntime":"nt","nonce":"no"}"#,

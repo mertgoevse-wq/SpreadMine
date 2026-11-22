@@ -1,9 +1,9 @@
-use std::path::Path;
 use spreadmine_device::discovery::WorkerRole;
 use spreadmine_device::manager::{
     DeviceEvent, DeviceTelemetry, DualEsp32Manager, RAW_LOG_TAIL_LIMIT,
 };
 use spreadmine_device::provisioner::NerdMinerConfig;
+use std::path::Path;
 
 #[tokio::test]
 async fn test_manager_initial_state() {
@@ -17,6 +17,33 @@ async fn test_manager_initial_state() {
     assert!(!snapshot.both_connected);
     assert!(snapshot.worker_a.is_none());
     assert!(snapshot.worker_b.is_none());
+}
+
+#[tokio::test]
+async fn test_usb_reconnect_does_not_count_the_same_hashes_twice() {
+    let manager = DualEsp32Manager::new();
+    manager
+        .register_device(WorkerRole::WorkerA, "COM_MOCK", "")
+        .await;
+    manager
+        .feed_line(
+            WorkerRole::WorkerA,
+            ">>> Completed 3 share(s), 1000 Khashes, avg. hashrate 211.50 KH/s",
+        )
+        .await;
+    manager.mark_disconnected(WorkerRole::WorkerA).await;
+    manager
+        .register_device(WorkerRole::WorkerA, "COM_MOCK", "")
+        .await;
+    manager
+        .feed_line(
+            WorkerRole::WorkerA,
+            ">>> Completed 4 share(s), 1500 Khashes, avg. hashrate 211.50 KH/s",
+        )
+        .await;
+    let snapshot = manager.get_snapshot().await;
+    assert_eq!(snapshot.total_khashes, 1500);
+    assert_eq!(snapshot.total_shares, 4);
 }
 
 #[tokio::test]
@@ -135,7 +162,9 @@ async fn test_manager_disconnect_handling() {
     assert_eq!(snapshot.combined_hashrate_khs, 0.0);
     assert!(!snapshot.any_connected);
 
-    let event = rx.try_recv().expect("Should have received disconnect event");
+    let event = rx
+        .try_recv()
+        .expect("Should have received disconnect event");
     match event {
         DeviceEvent::DeviceDisconnected { role, port } => {
             assert_eq!(role, WorkerRole::WorkerA);
@@ -280,10 +309,7 @@ async fn test_manager_session_totals_and_metadata_across_reconnect() {
     assert_eq!(worker_a.assigned_pool, "eusolo.ckpool.org");
     assert_eq!(worker_a.assigned_port, 3333);
     assert_eq!(worker_a.assigned_mode, "Solo");
-    assert_eq!(
-        worker_a.btc_address,
-        "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
-    );
+    assert_eq!(worker_a.btc_address, "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa");
     assert_eq!(worker_a.firmware_version, "V1.8.3");
     assert_eq!(snap.total_shares, 7);
     assert_eq!(snap.total_khashes, 3100);

@@ -112,24 +112,6 @@ pub fn default_pool_endpoints() -> Vec<PoolEndpoint> {
             payout_scheme: "FPPS/PPS+".to_string(),
             description: "ViaBTC pooled mining (requires ViaBTC account username)".to_string(),
         },
-        PoolEndpoint {
-            id: "nerdminer-pool".to_string(),
-            name: "NerdMiner Pool (Low-Diff)".to_string(),
-            host: "pool.nerdminer.io".to_string(),
-            port: 3333,
-            kind: PoolKind::Pool,
-            payout_scheme: "Share-tracked Lottery".to_string(),
-            description: "NerdMiner Stratum endpoint with low initial difficulty".to_string(),
-        },
-        PoolEndpoint {
-            id: "public-pool-21496-pool".to_string(),
-            name: "Public Pool 21496 (Stats)".to_string(),
-            host: "public-pool.io".to_string(),
-            port: 21496,
-            kind: PoolKind::Pool,
-            payout_scheme: "Share-tracked 0% fee".to_string(),
-            description: "Public Pool endpoint with live per-worker share tracking".to_string(),
-        },
     ]
 }
 
@@ -184,7 +166,8 @@ pub async fn benchmark_custom_pools(
 ) -> Vec<PoolBenchmarkResult> {
     let mut join_set = JoinSet::new();
 
-    for endpoint in endpoints.iter().cloned() {
+    for endpoint in endpoints {
+        let endpoint = endpoint.clone();
         let addr = btc_address.to_string();
         join_set.spawn(async move { benchmark_single_pool(&endpoint, &addr).await });
     }
@@ -207,7 +190,7 @@ pub fn recommend_best_pool(
 ) -> Option<&PoolBenchmarkResult> {
     results
         .iter()
-        .filter(|r| r.reachable && kind.is_none_or(|k| r.endpoint.kind == k))
+        .filter(|r| r.reachable && r.authorized && kind.is_none_or(|k| r.endpoint.kind == k))
         .max_by(|a, b| a.score.total_cmp(&b.score))
 }
 
@@ -219,8 +202,7 @@ pub async fn benchmark_single_pool(
     let target_addr = format!("{}:{}", endpoint.host, endpoint.port);
     let tcp_start = Instant::now();
 
-    let stream = match timeout(Duration::from_secs(4), connect_tcp_ipv4_first(&target_addr)).await
-    {
+    let stream = match timeout(Duration::from_secs(4), connect_tcp_ipv4_first(&target_addr)).await {
         Ok(Ok(s)) => s,
         _ => {
             return PoolBenchmarkResult {
@@ -417,7 +399,7 @@ mod tests {
     #[test]
     fn test_default_pool_endpoints_catalog() {
         let pools = default_pool_endpoints();
-        assert_eq!(pools.len(), 8);
+        assert_eq!(pools.len(), 6);
         assert!(pools
             .iter()
             .any(|p| p.host == "pool.nerdminer.io" && p.port == 3333 && p.kind == PoolKind::Solo));
@@ -436,12 +418,25 @@ mod tests {
         assert!(pools
             .iter()
             .any(|p| p.host == "btc.viabtc.io" && p.port == 3333 && p.kind == PoolKind::Pool));
-        assert!(pools
-            .iter()
-            .any(|p| p.host == "pool.nerdminer.io" && p.port == 3333 && p.kind == PoolKind::Pool));
-        assert!(pools
-            .iter()
-            .any(|p| p.host == "public-pool.io" && p.port == 21496 && p.kind == PoolKind::Pool));
+        assert!(pools.iter().filter(|p| p.kind == PoolKind::Pool).all(|p| ![
+            "pool.nerdminer.io",
+            "public-pool.io"
+        ]
+        .contains(&p.host.as_str())));
+    }
+
+    #[test]
+    fn unauthorized_endpoint_is_never_recommended() {
+        let result = PoolBenchmarkResult {
+            endpoint: default_pool_endpoints().remove(0),
+            reachable: true,
+            authorized: false,
+            tcp_latency_ms: Some(1),
+            stratum_latency_ms: Some(1),
+            initial_difficulty: Some(0.001),
+            score: 100.0,
+        };
+        assert!(recommend_best_pool(&[result], None).is_none());
     }
 
     #[tokio::test]
@@ -467,7 +462,8 @@ mod tests {
                             }
                             Some("mining.authorize") => {
                                 let diff = "{\"id\":null,\"method\":\"mining.set_difficulty\",\"params\":[0.001]}\n";
-                                let resp = format!("{{\"id\":{},\"result\":true,\"error\":null}}\n", id);
+                                let resp =
+                                    format!("{{\"id\":{},\"result\":true,\"error\":null}}\n", id);
                                 let _ = write_half.write_all(diff.as_bytes()).await;
                                 let _ = write_half.write_all(resp.as_bytes()).await;
                                 let _ = write_half.flush().await;

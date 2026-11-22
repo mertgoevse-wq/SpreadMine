@@ -53,6 +53,8 @@ pub struct StrategyPlan {
 /// Shared state driving both the Web Control Center and CLI runtime loops.
 #[derive(Clone)]
 pub struct ControlCenterState {
+    pub cpu_autonomy_available: bool,
+    pub autonomy: Arc<tokio::sync::Mutex<crate::autonomy::AutonomyManager>>,
     pub coordinator: Arc<Mutex<MiningCoordinator>>,
     pub device_manager: Arc<DualEsp32Manager>,
     pub stratum_client: Arc<RwLock<Option<StratumClient>>>,
@@ -76,6 +78,10 @@ impl ControlCenterState {
         password: String,
     ) -> Self {
         Self {
+            cpu_autonomy_available: true,
+            autonomy: Arc::new(tokio::sync::Mutex::new(
+                crate::autonomy::AutonomyManager::default(),
+            )),
             coordinator,
             device_manager,
             stratum_client,
@@ -283,6 +289,12 @@ impl ControlCenterState {
     pub async fn status_json(&self) -> serde_json::Value {
         let state = self.snapshot_dashboard().await;
         let earnings = state.earnings_summary();
+        let plan = Self::build_strategy_plan(
+            state.cluster_strategy,
+            &state.active_solo_endpoint,
+            &state.active_pool_endpoint,
+            &state.pool_benchmarks,
+        );
         serde_json::json!({
             "ok": true,
             "wallet_address": state.wallet_address,
@@ -295,6 +307,12 @@ impl ControlCenterState {
                 "active_pool_endpoint": state.active_pool_endpoint,
             },
             "earnings": earnings,
+            "desired_routing": {
+                "cpu": { "host": plan.cpu_host, "port": plan.cpu_port, "mode": plan.cpu_mode },
+                "worker_a": { "host": plan.worker_a_host, "port": plan.worker_a_port, "mode": plan.worker_a_mode },
+                "worker_b": { "host": plan.worker_b_host, "port": plan.worker_b_port, "mode": plan.worker_b_mode },
+                "note": "Soll-Ziele; keine Bestätigung der aktiven Geräte-Konfiguration"
+            },
             "lifetime": {
                 "hashes": state.lifetime_hashes,
                 "shares": state.lifetime_shares,
@@ -346,25 +364,6 @@ impl ControlCenterState {
             (plan, cpu_endpoint, latency)
         };
 
-        self.device_manager
-            .set_device_assignment(
-                WorkerRole::WorkerA,
-                &plan.worker_a_host,
-                plan.worker_a_port,
-                plan.worker_a_mode,
-                &self.wallet_address,
-            )
-            .await;
-        self.device_manager
-            .set_device_assignment(
-                WorkerRole::WorkerB,
-                &plan.worker_b_host,
-                plan.worker_b_port,
-                plan.worker_b_mode,
-                &self.wallet_address,
-            )
-            .await;
-
         let switched_stratum = self
             .reconnect_stratum_if_needed(&plan.cpu_host, plan.cpu_port)
             .await;
@@ -399,13 +398,15 @@ impl ControlCenterState {
         };
 
         Ok(serde_json::json!({
-            "ok": true,
+            "ok": flash_results.as_ref().is_none_or(|r| r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)),
             "strategy": strategy.as_api_str(),
             "label": strategy.label_de(),
             "cpu_endpoint": cpu_endpoint,
             "worker_a": { "host": plan.worker_a_host, "port": plan.worker_a_port, "mode": plan.worker_a_mode },
             "worker_b": { "host": plan.worker_b_host, "port": plan.worker_b_port, "mode": plan.worker_b_mode },
             "stratum_reconnected": switched_stratum,
+            "routing_confirmation": "requested",
+            "boards_confirmed": false,
             "flash_results": flash_results,
         }))
     }
@@ -524,26 +525,6 @@ impl ControlCenterState {
             let switched = self
                 .reconnect_stratum_if_needed(&plan.cpu_host, plan.cpu_port)
                 .await;
-            if switched {
-                self.device_manager
-                    .set_device_assignment(
-                        WorkerRole::WorkerA,
-                        &plan.worker_a_host,
-                        plan.worker_a_port,
-                        plan.worker_a_mode,
-                        &self.wallet_address,
-                    )
-                    .await;
-                self.device_manager
-                    .set_device_assignment(
-                        WorkerRole::WorkerB,
-                        &plan.worker_b_host,
-                        plan.worker_b_port,
-                        plan.worker_b_mode,
-                        &self.wallet_address,
-                    )
-                    .await;
-            }
             switched
         } else {
             false
@@ -784,7 +765,10 @@ pub async fn start_web_server(
         .await
         .with_context(|| format!("Failed to bind Web Control Center on {}", bind_addr))?;
     let local_addr = listener.local_addr()?;
-    info!("SpreadMine Web Control Center listening on http://{}", local_addr);
+    info!(
+        "SpreadMine Web Control Center listening on http://{}",
+        local_addr
+    );
 
     let handle = tokio::spawn(async move {
         loop {
@@ -813,6 +797,9 @@ struct HttpRequest {
     method: String,
     path: String,
     body: Vec<u8>,
+    host: String,
+    origin: Option<String>,
+    content_type: String,
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
@@ -846,8 +833,17 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
     let path = raw_target.split('?').next().unwrap_or("/").to_string();
 
     let mut content_length: usize = 0;
+    let mut host = String::new();
+    let mut origin = None;
+    let mut content_type = String::new();
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "host" => host = val.trim().to_string(),
+                "origin" => origin = Some(val.trim().to_string()),
+                "content-type" => content_type = val.trim().to_string(),
+                _ => {}
+            }
             if name.trim().eq_ignore_ascii_case("content-length") {
                 content_length = val.trim().parse::<usize>().unwrap_or(0).min(1_048_576);
             }
@@ -866,7 +862,32 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>
     }
     body.truncate(content_length);
 
-    Ok(Some(HttpRequest { method, path, body }))
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        body,
+        host,
+        origin,
+        content_type,
+    }))
+}
+
+fn permitted_mutation(req: &HttpRequest) -> bool {
+    let host = req.host.to_ascii_lowercase();
+    let hostname = host.split(':').next().unwrap_or("");
+    let loopback = matches!(hostname, "127.0.0.1" | "localhost");
+    let same_origin = req
+        .origin
+        .as_deref()
+        .is_none_or(|origin| origin.eq_ignore_ascii_case(&format!("http://{}", req.host)));
+    let json = req
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .eq_ignore_ascii_case("application/json");
+    loopback && same_origin && json
 }
 
 async fn write_http_response(
@@ -877,7 +898,7 @@ async fn write_http_response(
     body: &[u8],
 ) -> Result<()> {
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         status,
         reason,
         content_type,
@@ -896,7 +917,14 @@ async fn write_json_response(
     payload: &serde_json::Value,
 ) -> Result<()> {
     let bytes = serde_json::to_vec(payload)?;
-    write_http_response(stream, status, reason, "application/json; charset=utf-8", &bytes).await
+    write_http_response(
+        stream,
+        status,
+        reason,
+        "application/json; charset=utf-8",
+        &bytes,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -922,6 +950,18 @@ async fn handle_http_connection(mut stream: TcpStream, state: ControlCenterState
         return Ok(());
     };
 
+    if req.method == "POST" && !permitted_mutation(&req) {
+        return write_json_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            &serde_json::json!({
+                "ok": false, "error": "Nur lokale JSON-Anfragen vom gleichen Ursprung sind erlaubt."
+            }),
+        )
+        .await;
+    }
+
     if req.method == "OPTIONS" {
         return write_http_response(&mut stream, 204, "No Content", "text/plain", b"").await;
     }
@@ -937,9 +977,61 @@ async fn handle_http_connection(mut stream: TcpStream, state: ControlCenterState
             )
             .await
         }
+        ("GET", "/assets/cockpit.css") => {
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "text/css; charset=utf-8",
+                include_bytes!("ui/cockpit.css"),
+            )
+            .await
+        }
+        ("GET", "/assets/cockpit.js") => {
+            write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/javascript; charset=utf-8",
+                include_bytes!("ui/cockpit.js"),
+            )
+            .await
+        }
         ("GET", "/api/status") => {
             let json = state.status_json().await;
             write_json_response(&mut stream, 200, "OK", &json).await
+        }
+        ("GET", "/api/autonomy") => {
+            let mut status = state.autonomy.lock().await.status();
+            status["runtime_available"] = serde_json::json!(state.cpu_autonomy_available);
+            write_json_response(&mut stream, 200, "OK", &status).await
+        }
+        ("POST", "/api/autonomy/config")
+        | ("POST", "/api/autonomy/start")
+        | ("POST", "/api/autonomy/stop") => {
+            if req.path == "/api/autonomy/start" && !state.cpu_autonomy_available {
+                return write_json_response(&mut stream,400,"Bad Request",
+                    &serde_json::json!({"ok":false,"error":"CPU-Automatik erfordert einen Dienststart mit --cpu-mode auto"})).await;
+            }
+            let value: serde_json::Value = match serde_json::from_slice(&req.body) {
+                Ok(value) => value,
+                Err(error) => return write_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({ "ok": false, "error": format!("Ungültiges JSON: {}", error) })).await,
+            };
+            let mut autonomy = state.autonomy.lock().await;
+            let result = match req.path.as_str() {
+                "/api/autonomy/start" => {
+                    match autonomy.configure(serde_json::json!({"enabled": true})) {
+                        Ok(()) => autonomy.tick().await,
+                        Err(error) => Err(error),
+                    }
+                }
+                "/api/autonomy/stop" => autonomy.disable().await,
+                _ => autonomy.configure(value),
+            };
+            match result {
+                Ok(()) => write_json_response(&mut stream, 200, "OK", &serde_json::json!({"ok": true, "autonomy": autonomy.status()})).await,
+                Err(error) => write_json_response(&mut stream, 400, "Bad Request", &serde_json::json!({"ok": false, "error": error.to_string(), "autonomy": autonomy.status()})).await,
+            }
         }
         ("POST", "/api/mode") => {
             let parsed: ModeRequest = if req.body.is_empty() {
@@ -1076,546 +1168,38 @@ async fn handle_http_connection(mut stream: TcpStream, state: ControlCenterState
     }
 }
 
-/// Embedded single-file German Dark-Mode Control Center HTML/CSS/JS.
-pub const DASHBOARD_HTML: &str = r##"<!DOCTYPE html>
-<html lang="de">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>SpreadMine Control Center — Bitcoin & Dual ESP32-C3 Cluster</title>
-<style>
-  :root {
-    --bg: #0b0f17;
-    --panel: #121826;
-    --panel-alt: #182032;
-    --border: #253047;
-    --text: #e6edf7;
-    --muted: #8fa1be;
-    --accent: #f7931a;
-    --accent-soft: rgba(247, 147, 26, 0.14);
-    --green: #22c55e;
-    --green-soft: rgba(34, 197, 94, 0.14);
-    --blue: #38bdf8;
-    --blue-soft: rgba(56, 189, 248, 0.14);
-    --purple: #a855f7;
-    --red: #ef4444;
-    --red-soft: rgba(239, 68, 68, 0.14);
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    padding: 20px;
-    background: radial-gradient(circle at top right, #161f33 0%, var(--bg) 55%);
-    color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-    line-height: 1.45;
-  }
-  .container { max-width: 1400px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
-  .header {
-    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
-    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 18px 22px;
-  }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .logo {
-    width: 42px; height: 42px; border-radius: 10px;
-    background: linear-gradient(135deg, #f7931a, #ffb347);
-    color: #0b0f17; font-weight: 900; font-size: 22px;
-    display: flex; align-items: center; justify-content: center;
-  }
-  h1 { margin: 0; font-size: 1.35rem; letter-spacing: 0.2px; }
-  .subtitle { color: var(--muted); font-size: 0.86rem; }
-  .badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .badge {
-    padding: 6px 12px; border-radius: 999px; font-size: 0.8rem; font-weight: 600;
-    border: 1px solid var(--border); background: var(--panel-alt);
-  }
-  .badge.online { background: var(--green-soft); color: var(--green); border-color: rgba(34,197,94,0.4); }
-  .badge.offline { background: var(--red-soft); color: var(--red); border-color: rgba(239,68,68,0.4); }
-  .badge.wallet { font-family: ui-monospace, Consolas, monospace; color: var(--accent); border-color: rgba(247,147,26,0.35); }
-  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
-  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 16px; }
-  .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px;
-  }
-  .card h2 {
-    margin: 0 0 12px 0; font-size: 1rem; font-weight: 700; color: var(--text);
-    display: flex; justify-content: space-between; align-items: center;
-  }
-  .kpi-label { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.6px; }
-  .kpi-val { font-size: 1.65rem; font-weight: 800; margin: 4px 0; }
-  .kpi-sub { color: var(--muted); font-size: 0.82rem; }
-  .strategy-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
-  .btn {
-    cursor: pointer; border: 1px solid var(--border); background: var(--panel-alt); color: var(--text);
-    border-radius: 10px; padding: 11px 14px; font-size: 0.88rem; font-weight: 600;
-    transition: all 0.15s ease; text-align: left; display: inline-flex; flex-direction: column; gap: 3px;
-  }
-  .btn:hover { border-color: var(--accent); transform: translateY(-1px); }
-  .btn.active { background: var(--accent-soft); border-color: var(--accent); color: #fff; }
-  .btn.inline { flex-direction: row; align-items: center; gap: 8px; padding: 9px 14px; }
-  .btn.primary { background: linear-gradient(135deg, #f7931a, #e57e06); color: #0b0f17; border-color: #f7931a; font-weight: 700; }
-  .btn.info { background: var(--blue-soft); border-color: rgba(56,189,248,0.45); color: #bfe9ff; }
-  .btn.danger { background: var(--red-soft); border-color: rgba(239,68,68,0.45); color: #fecaca; }
-  .btn small { font-weight: 400; color: var(--muted); font-size: 0.76rem; }
-  .btn.active small { color: #ffd9a8; }
-  .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
-  .toast {
-    padding: 10px 14px; border-radius: 10px; font-size: 0.86rem; display: none;
-    border: 1px solid var(--border); background: var(--panel-alt);
-  }
-  .toast.show { display: block; }
-  .toast.ok { border-color: rgba(34,197,94,0.5); background: var(--green-soft); color: #bbf7d0; }
-  .toast.err { border-color: rgba(239,68,68,0.5); background: var(--red-soft); color: #fecaca; }
-  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
-  th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; }
-  th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; }
-  tr:last-child td { border-bottom: none; }
-  .mono { font-family: ui-monospace, Consolas, monospace; }
-  .bar-wrap { width: 110px; height: 8px; background: #1e293b; border-radius: 999px; overflow: hidden; }
-  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--blue), var(--green)); }
-  .pill { padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; }
-  .pill.ok { background: var(--green-soft); color: var(--green); }
-  .pill.bad { background: var(--red-soft); color: var(--red); }
-  .pill.solo { background: var(--accent-soft); color: var(--accent); }
-  .pill.pool { background: var(--blue-soft); color: var(--blue); }
-  .log-box {
-    background: #070a10; border: 1px solid var(--border); border-radius: 10px;
-    padding: 10px 12px; max-height: 240px; overflow-y: auto;
-    font-family: ui-monospace, Consolas, monospace; font-size: 0.79rem; color: #cbd5e1;
-  }
-  .log-line { padding: 2px 0; border-bottom: 1px solid rgba(37,48,71,0.45); }
-  .check-label { font-size: 0.83rem; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-  @media (max-width: 640px) { .grid-2 { grid-template-columns: 1fr; } }
-</style>
-</head>
-<body>
-<div class="container">
-  <header class="header">
-    <div class="brand">
-      <div class="logo">₿</div>
-      <div>
-        <h1>SpreadMine Control Center</h1>
-        <div class="subtitle">PC CPU SHA-256d Engine + Dual ESP32-C3 NerdMiner V2 Cluster</div>
-      </div>
-    </div>
-    <div class="badges">
-      <span id="badge-stratum" class="badge offline">○ OFFLINE</span>
-      <span id="badge-strategy" class="badge">Strategie: Auto-Smart</span>
-      <span id="badge-wallet" class="badge wallet">Wallet: 1PU8iDBeUtcd88M7gMuKyyXRF4Y28whd69</span>
-    </div>
-  </header>
-
-  <div id="toast" class="toast"></div>
-
-  <section class="grid-4">
-    <div class="card">
-      <div class="kpi-label">Cluster Hashrate (PC + ESP32)</div>
-      <div id="kpi-hashrate" class="kpi-val">0.00 H/s</div>
-      <div id="kpi-hashrate-sub" class="kpi-sub">PC: 0 H/s | ESP32: 0 kH/s</div>
-    </div>
-    <div class="card">
-      <div class="kpi-label">Shares &amp; Difficulty</div>
-      <div id="kpi-shares" class="kpi-val">0 / 0</div>
-      <div id="kpi-diff-sub" class="kpi-sub">Target: 1.00 | Best: 0.00</div>
-    </div>
-    <div class="card">
-      <div class="kpi-label">Arbeit &amp; Geschätzter Ertrag</div>
-      <div id="kpi-earnings" class="kpi-val">0 Sats</div>
-      <div id="kpi-earnings-sub" class="kpi-sub">0.00000000 BTC | 0.0000 EUR</div>
-    </div>
-    <div class="card">
-      <div class="kpi-label">Solo 3.125 BTC Chance &amp; Lifetime</div>
-      <div id="kpi-solo" class="kpi-val">0.00e+0% / J</div>
-      <div id="kpi-lifetime" class="kpi-sub">Laufzeit: 00:00:00 | Lifetime: 0 Hashes</div>
-    </div>
-  </section>
-
-  <section class="grid-2">
-    <div class="card">
-      <h2>Mining-Strategie (One-Click Steuerung)</h2>
-      <div class="strategy-grid">
-        <button class="btn" id="btn-strat-hybrid" onclick="setStrategy('hybrid')">
-          <span>1 im Pool + 1 Solo (Hybrid)</span>
-          <small>Worker A Solo-Lotterie, Worker B &amp; PC Pool</small>
-        </button>
-        <button class="btn" id="btn-strat-both_solo" onclick="setStrategy('both_solo')">
-          <span>Beide Solo (3.125 BTC Lotterie)</span>
-          <small>Alle Geräte schürfen auf den vollen Block</small>
-        </button>
-        <button class="btn" id="btn-strat-both_pool" onclick="setStrategy('both_pool')">
-          <span>Beide im Pool</span>
-          <small>Gemeinsame Pool-Shares auf allen Geräten</small>
-        </button>
-        <button class="btn" id="btn-strat-auto" onclick="setStrategy('auto')">
-          <span>Auto-Smart (Beste Methode)</span>
-          <small>Automatische Pool-Wahl &amp; Live-Failover</small>
-        </button>
-      </div>
-      <div class="toolbar">
-        <label class="check-label">
-          <input type="checkbox" id="chk-sync-spiffs" checked />
-          ESP32-C3 SPIFFS beim Strategiewechsel direkt synchronisieren
-        </label>
-      </div>
-      <div class="kpi-sub" id="strategy-endpoints" style="margin-top:8px;">
-        Aktiver Solo-Pool: — | Aktiver Pool: — | CPU Stratum: —
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>ESP32-C3 Provisioning &amp; Live Pool-Optimierung</h2>
-      <div class="toolbar" style="margin-top:0;">
-        <button class="btn inline info" onclick="flashBoards('worker_a', false)">SPIFFS Sync Worker A (COM5)</button>
-        <button class="btn inline info" onclick="flashBoards('worker_b', false)">SPIFFS Sync Worker B (COM6)</button>
-        <button class="btn inline primary" onclick="flashBoards('both', false)">ESP32-C3 Board Config Sync (Beide)</button>
-      </div>
-      <div class="toolbar">
-        <button class="btn inline danger" onclick="flashBoards('worker_a', true)">Erase &amp; Full NerdMiner V2 Flash (Worker A)</button>
-        <button class="btn inline danger" onclick="flashBoards('worker_b', true)">Erase &amp; Full NerdMiner V2 Flash (Worker B)</button>
-        <button class="btn inline danger" onclick="flashBoards('both', true)">Erase &amp; Full NerdMiner V2 Flash (Beide)</button>
-      </div>
-      <div class="toolbar">
-        <button class="btn inline info" onclick="benchmarkPools()">Live Pool Benchmark</button>
-        <button class="btn inline primary" onclick="autoSwitchPools()">Auto-Switch auf besten Pool</button>
-      </div>
-      <div class="kpi-sub" style="margin-top:8px;">
-        Wallet-Ziel für SPIFFS &amp; Full-Flash: <span class="mono">1PU8iDBeUtcd88M7gMuKyyXRF4Y28whd69</span>
-      </div>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>ESP32-C3 Worker (COM5 / COM6) &amp; Ertragsprognose</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>Gerät</th>
-          <th>Port / MAC</th>
-          <th>Status</th>
-          <th>Modus &amp; Pool</th>
-          <th>Hashrate</th>
-          <th>Shares (Session)</th>
-          <th>Temperatur</th>
-          <th>Best Diff</th>
-        </tr>
-      </thead>
-      <tbody id="esp32-tbody"></tbody>
-    </table>
-    <div class="kpi-sub" id="earnings-detail" style="margin-top:10px;"></div>
-  </section>
-
-  <section class="grid-2">
-    <div class="card">
-      <h2>PC CPU Worker Threads <span id="cpu-tier-pill" class="pill pool">—</span></h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Thread</th>
-            <th>Kern-Typ</th>
-            <th>Hashrate</th>
-            <th>Hashes</th>
-            <th>Auslastung</th>
-          </tr>
-        </thead>
-        <tbody id="cpu-tbody"></tbody>
-      </table>
-    </div>
-
-    <div class="card">
-      <h2>Pool Latency Benchmark Ergebnisse</h2>
-      <table>
-        <thead>
-          <tr>
-            <th>Pool</th>
-            <th>Typ</th>
-            <th>TCP / Stratum</th>
-            <th>Auth</th>
-            <th>Diff</th>
-            <th>Score</th>
-          </tr>
-        </thead>
-        <tbody id="pool-tbody"></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="card">
-    <h2>Live Activity Logs (System, Stratum &amp; ESP32 Serial)</h2>
-    <div id="log-box" class="log-box"></div>
-  </section>
-</div>
-
-<script>
-function fmtHashrate(h) {
-  if (h >= 1e9) return (h / 1e9).toFixed(2) + ' GH/s';
-  if (h >= 1e6) return (h / 1e6).toFixed(2) + ' MH/s';
-  if (h >= 1e3) return (h / 1e3).toFixed(2) + ' kH/s';
-  return h.toFixed(2) + ' H/s';
-}
-function fmtUptime(s) {
-  const h = String(Math.floor(s / 3600)).padStart(2, '0');
-  const m = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
-  const sec = String(s % 60).padStart(2, '0');
-  return h + ':' + m + ':' + sec;
-}
-function showToast(msg, isOk) {
-  const el = document.getElementById('toast');
-  el.textContent = msg;
-  el.className = 'toast show ' + (isOk ? 'ok' : 'err');
-  setTimeout(() => { el.className = 'toast'; }, 6000);
-}
-function cell(text, cls) {
-  const td = document.createElement('td');
-  if (cls) td.className = cls;
-  td.textContent = text;
-  return td;
-}
-
-async function apiPost(url, payload) {
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload || {})
-    });
-    const data = await res.json();
-    if (!res.ok || data.ok === false) {
-      const resultsMsg = Array.isArray(data.results)
-        ? data.results.map(r => r.message || r.error).filter(Boolean).join(' | ')
-        : '';
-      const errMsg = data.error || data.message || resultsMsg || ('HTTP ' + res.status);
-      showToast(errMsg, false);
-    }
-    return data;
-  } catch (err) {
-    showToast('Verbindungsfehler: ' + err.message, false);
-    return null;
-  }
-}
-
-async function setStrategy(strategy) {
-  const sync = document.getElementById('chk-sync-spiffs').checked;
-  const data = await apiPost('/api/mode', { strategy, sync_esp32: sync });
-  if (data && data.ok) {
-    showToast('Strategie aktiv: ' + data.label + ' (CPU -> ' + data.cpu_endpoint + ')', true);
-    refreshStatus();
-  }
-}
-
-async function flashBoards(target, full) {
-  showToast((full ? 'Erase & Full NerdMiner V2 Flash' : 'SPIFFS Sync') + ' gestartet für ' + target + '...', true);
-  const data = await apiPost('/api/flash', { target, full });
-  if (data && data.ok) {
-    showToast(data.message || ((full ? 'Erase & Full-Flash' : 'SPIFFS-Sync') + ' abgeschlossen'), true);
-    refreshStatus();
-  }
-}
-
-async function benchmarkPools() {
-  showToast('Pool-Latenz-Benchmark läuft...', true);
-  const data = await apiPost('/api/benchmark-pools', {});
-  if (data && data.ok) {
-    showToast('Benchmark abgeschlossen: Solo=' + data.active_solo_endpoint + ', Pool=' + data.active_pool_endpoint, true);
-    refreshStatus();
-  }
-}
-
-async function autoSwitchPools() {
-  showToast('Suche besten Stratum-Endpunkt für Auto-Switch...', true);
-  const data = await apiPost('/api/auto-switch', {});
-  if (data && data.ok) {
-    showToast((data.switched ? 'Gewechselt auf ' : 'Bereits optimal: ') + data.cpu_endpoint, true);
-    refreshStatus();
-  }
-}
-
-function renderBoardRow(tbody, label, defaultPort, dev) {
-  const tr = document.createElement('tr');
-  tr.appendChild(cell(label));
-  if (!dev || !dev.connected) {
-    tr.appendChild(cell(((dev && dev.port_name) || defaultPort) + ' / ' + ((dev && dev.mac_address) || '—'), 'mono'));
-    const tdSt = document.createElement('td');
-    const sp = document.createElement('span');
-    sp.className = 'pill bad';
-    sp.textContent = 'Nicht verbunden (USB prüfen)';
-    tdSt.appendChild(sp);
-    tr.appendChild(tdSt);
-    tr.appendChild(cell('Auto-Flash bereit (Am Board: BOOT halten + kurz RST drücken / Datenkabel prüfen)'));
-    tr.appendChild(cell('0.00 kH/s'));
-    tr.appendChild(cell('0 Shares | 0 MH | 0 Jobs'));
-    tr.appendChild(cell('N/A'));
-    tr.appendChild(cell('—'));
-    tbody.appendChild(tr);
-    return;
-  }
-  tr.appendChild(cell((dev.port_name || defaultPort) + ' / ' + (dev.mac_address || '—'), 'mono'));
-  const tdSt = document.createElement('td');
-  const sp = document.createElement('span');
-  const khs = dev.stats?.hashrate_khs ?? 0;
-  if (khs > 0) {
-    sp.className = 'pill ok';
-    sp.textContent = '● Aktiv am Minen (Verifiziert) · ' + (dev.firmware_version || 'NerdMiner V2');
-  } else {
-    sp.className = 'pill pool';
-    sp.textContent = '◐ Verbunden (Boot / Stratum-Sync...)';
-  }
-  tdSt.appendChild(sp);
-  tr.appendChild(tdSt);
-
-  const mode = dev.assigned_mode || 'NerdMiner';
-  const pool = dev.assigned_pool ? (dev.assigned_pool + ':' + (dev.assigned_port || 3333)) : 'Auto';
-  const tdMode = document.createElement('td');
-  const mp = document.createElement('span');
-  mp.className = 'pill ' + (mode.toLowerCase().includes('solo') ? 'solo' : 'pool');
-  mp.textContent = mode;
-  tdMode.appendChild(mp);
-  tdMode.appendChild(document.createTextNode(' ' + pool));
-  tr.appendChild(tdMode);
-
-  tr.appendChild(cell(khs.toFixed(2) + ' kH/s'));
-  tr.appendChild(cell(
-    (dev.stats?.shares ?? 0) + ' Shares | ' +
-    (dev.stats?.total_mhashes ?? 0) + ' MH | ' +
-    (dev.stats?.block_templates ?? 0) + ' Jobs'
-  ));
-  const temp = dev.stats?.temperature != null ? dev.stats.temperature.toFixed(1) + ' °C' : 'N/A';
-  tr.appendChild(cell(temp));
-  tr.appendChild(cell(dev.stats?.best_difficulty || '—'));
-  tbody.appendChild(tr);
-}
-
-async function refreshStatus() {
-  try {
-    const res = await fetch('/api/status');
-    const data = await res.json();
-    if (!data || !data.dashboard) return;
-
-    const d = data.dashboard;
-    const e = data.earnings;
-    const strat = data.strategy;
-
-    const bStrat = document.getElementById('badge-stratum');
-    bStrat.textContent = d.stratum_connected ? '● ONLINE (' + d.stratum_url + ')' : '○ OFFLINE (' + d.stratum_url + ')';
-    bStrat.className = 'badge ' + (d.stratum_connected ? 'online' : 'offline');
-
-    document.getElementById('badge-strategy').textContent = 'Strategie: ' + strat.label;
-    document.getElementById('badge-wallet').textContent = 'Wallet: ' + data.wallet_address;
-
-    ['hybrid', 'both_solo', 'both_pool', 'auto'].forEach(id => {
-      const btn = document.getElementById('btn-strat-' + id);
-      if (btn) btn.className = 'btn' + (strat.id === id ? ' active' : '');
-    });
-
-    document.getElementById('strategy-endpoints').textContent =
-      'Aktiver Solo-Pool: ' + strat.active_solo_endpoint +
-      ' | Aktiver Pool: ' + strat.active_pool_endpoint +
-      ' | CPU Stratum: ' + (d.stratum_url || '—') +
-      (d.pool_latency_ms != null ? ' (' + d.pool_latency_ms + ' ms)' : '');
-
-    const espKhs = d.esp32_snapshot ? d.esp32_snapshot.combined_hashrate_khs : 0;
-    document.getElementById('kpi-hashrate').textContent = fmtHashrate(e.total_cluster_hashrate_hs);
-    document.getElementById('kpi-hashrate-sub').textContent =
-      'PC: ' + fmtHashrate(d.current_hashrate) + ' (Peak: ' + fmtHashrate(d.peak_hashrate) + ') | ESP32: ' + espKhs.toFixed(2) + ' kH/s';
-
-    document.getElementById('kpi-shares').textContent = d.shares_accepted + ' / ' + d.shares_rejected;
-    document.getElementById('kpi-diff-sub').textContent =
-      'Target: ' + d.target_difficulty.toFixed(4) + ' | Best: ' + d.best_difficulty.toFixed(4) + ' | Job: ' + (d.current_job_id || '—');
-
-    document.getElementById('kpi-earnings').textContent = e.estimated_earnings_sats + ' Sats';
-    document.getElementById('kpi-earnings-sub').textContent =
-      e.estimated_earnings_btc.toFixed(8) + ' BTC | ' + e.estimated_earnings_eur.toFixed(4) + ' EUR';
-
-    document.getElementById('kpi-solo').textContent = e.solo_block_chance_annual_pct.toExponential(2) + '% / J';
-    document.getElementById('kpi-lifetime').textContent =
-      'Laufzeit: ' + fmtUptime(d.uptime_secs) + ' | Lifetime: ' + (data.lifetime.hashes || 0).toLocaleString('de-DE') + ' Hashes';
-
-    document.getElementById('earnings-detail').textContent =
-      'Tagesprognose (theoretisch): ' + e.daily_projection_sats.toFixed(6) + ' Sats/Tag (' +
-      e.daily_projection_eur.toFixed(6) + ' EUR/Tag) | Solo EV: ' +
-      e.solo_expected_value_btc_year.toExponential(2) + ' BTC/Jahr (' +
-      e.solo_expected_value_eur_year.toFixed(4) + ' EUR/Jahr bei 3.125 BTC Block-Reward)';
-
-    const espBody = document.getElementById('esp32-tbody');
-    espBody.innerHTML = '';
-    const snap = d.esp32_snapshot || {};
-    renderBoardRow(espBody, 'Worker A (ESP32-C3)', 'COM5', snap.worker_a);
-    renderBoardRow(espBody, 'Worker B (ESP32-C3)', 'COM6', snap.worker_b);
-
-    document.getElementById('cpu-tier-pill').textContent = d.cpu_tier + ' (' + d.active_threads + ' Threads)';
-    const cpuBody = document.getElementById('cpu-tbody');
-    cpuBody.innerHTML = '';
-    const maxThreadHr = Math.max(1, ...(d.thread_metrics || []).map(t => t.hashrate));
-    (d.thread_metrics || []).forEach(tm => {
-      const tr = document.createElement('tr');
-      tr.appendChild(cell('#' + tm.id, 'mono'));
-      tr.appendChild(cell(tm.is_p_core ? 'P-Core' : 'E-Core'));
-      tr.appendChild(cell(fmtHashrate(tm.hashrate), 'mono'));
-      tr.appendChild(cell(tm.hashes.toLocaleString('de-DE'), 'mono'));
-      const tdBar = document.createElement('td');
-      const wrap = document.createElement('div');
-      wrap.className = 'bar-wrap';
-      const fill = document.createElement('div');
-      fill.className = 'bar-fill';
-      fill.style.width = Math.min(100, Math.round((tm.hashrate / maxThreadHr) * 100)) + '%';
-      wrap.appendChild(fill);
-      tdBar.appendChild(wrap);
-      tr.appendChild(tdBar);
-      cpuBody.appendChild(tr);
-    });
-
-    const poolBody = document.getElementById('pool-tbody');
-    poolBody.innerHTML = '';
-    (d.pool_benchmarks || []).forEach(p => {
-      const tr = document.createElement('tr');
-      const epStr = p.endpoint.host + ':' + p.endpoint.port;
-      const activeTag = (epStr === strat.active_solo_endpoint || epStr === strat.active_pool_endpoint) ? ' ★' : '';
-      tr.appendChild(cell(p.endpoint.name + ' (' + epStr + ')' + activeTag));
-      const tdType = document.createElement('td');
-      const spType = document.createElement('span');
-      spType.className = 'pill ' + (p.endpoint.kind === 'Solo' ? 'solo' : 'pool');
-      spType.textContent = p.endpoint.kind;
-      tdType.appendChild(spType);
-      tr.appendChild(tdType);
-      const tcpStr = p.tcp_latency_ms != null ? p.tcp_latency_ms + ' ms' : 'Timeout';
-      const strStr = p.stratum_latency_ms != null ? p.stratum_latency_ms + ' ms' : '—';
-      tr.appendChild(cell(tcpStr + ' / ' + strStr, 'mono'));
-      const tdAuth = document.createElement('td');
-      const spAuth = document.createElement('span');
-      spAuth.className = 'pill ' + (p.authorized ? 'ok' : 'bad');
-      spAuth.textContent = p.authorized ? 'OK' : (p.reachable ? 'Abgelehnt' : 'Offline');
-      tdAuth.appendChild(spAuth);
-      tr.appendChild(tdAuth);
-      tr.appendChild(cell(p.initial_difficulty != null ? String(p.initial_difficulty) : '—', 'mono'));
-      tr.appendChild(cell(p.score.toFixed(1), 'mono'));
-      poolBody.appendChild(tr);
-    });
-
-    const logBox = document.getElementById('log-box');
-    logBox.innerHTML = '';
-    const logs = (d.recent_logs || []).slice().reverse();
-    logs.forEach(line => {
-      const div = document.createElement('div');
-      div.className = 'log-line';
-      div.textContent = line;
-      logBox.appendChild(div);
-    });
-  } catch (e) {
-    // Ignore transient poll errors
-  }
-}
-
-refreshStatus();
-setInterval(refreshStatus, 2000);
-</script>
-</body>
-</html>
-"##;
+/// Bundled German cockpit, served without external assets or dependencies.
+pub const DASHBOARD_HTML: &str = include_str!("ui/index.html");
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::coordinator::CoordinatorConfig;
     use tokio::io::{AsyncBufReadExt, BufReader};
+
+    #[test]
+    fn only_local_same_origin_json_can_mutate_settings() {
+        let mut req = HttpRequest {
+            method: "POST".into(),
+            path: "/api/autonomy/config".into(),
+            body: b"{}".to_vec(),
+            host: "127.0.0.1:7878".into(),
+            origin: Some("http://127.0.0.1:7878".into()),
+            content_type: "application/json; charset=utf-8".into(),
+        };
+        assert!(permitted_mutation(&req));
+        req.origin = Some("https://unrelated.example".into());
+        assert!(!permitted_mutation(&req));
+        req.origin = Some("null".into());
+        assert!(!permitted_mutation(&req));
+        req.origin = None;
+        assert!(permitted_mutation(&req));
+        req.content_type = "text/plain".into();
+        assert!(!permitted_mutation(&req));
+        req.content_type = "application/json".into();
+        req.host = "malicious.example:7878".into();
+        assert!(!permitted_mutation(&req));
+    }
 
     async fn send_http_raw(addr: std::net::SocketAddr, request: &str) -> (u16, String) {
         let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -1660,7 +1244,7 @@ mod tests {
         })));
         let dm = Arc::new(DualEsp32Manager::new());
         let stratum = Arc::new(RwLock::new(None));
-        let state = ControlCenterState::new(
+        let mut state = ControlCenterState::new(
             coord,
             dm,
             stratum,
@@ -1670,7 +1254,12 @@ mod tests {
             "x".to_string(),
         );
 
+        state.cpu_autonomy_available = false;
         let (addr, handle) = start_web_server(0, state).await.unwrap();
+        let (status, body) = send_http_raw(addr,
+            "POST /api/autonomy/start HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").await;
+        assert_eq!(status, 400);
+        assert!(body.contains("--cpu-mode auto"));
 
         // 1. GET /
         let (status, html) = send_http_raw(addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
@@ -1680,7 +1269,7 @@ mod tests {
         assert!(html.contains("Beide Solo"));
         assert!(html.contains("Beide im Pool"));
         assert!(html.contains("Auto-Smart"));
-        assert!(html.contains(DEFAULT_BITCOIN_ADDRESS));
+        assert!(html.contains("wallet-address"));
 
         // 2. GET /api/status
         let (status, body) =
@@ -1690,6 +1279,37 @@ mod tests {
         assert_eq!(status_json["ok"], true);
         assert_eq!(status_json["wallet_address"], DEFAULT_BITCOIN_ADDRESS);
         assert_eq!(status_json["strategy"]["id"], "auto");
+        assert!(status_json["earnings"]["pool_credit_sats"].is_null());
+        assert_eq!(
+            status_json["earnings"]["estimate_kind"],
+            "theoretical_gross"
+        );
+
+        let (status, _) = send_http_raw(
+            addr,
+            "GET /assets/cockpit.css HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, javascript) = send_http_raw(
+            addr,
+            "GET /assets/cockpit.js HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(javascript.contains("/api/autonomy/start"));
+        let (status, autonomy) = send_http_raw(
+            addr,
+            "GET /api/autonomy HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        let autonomy: serde_json::Value = serde_json::from_str(&autonomy).unwrap();
+        assert!(autonomy["enabled"].is_boolean());
+
+        let payload = r#"{"strategy":"both_solo"}"#;
+        let cross_origin = format!("POST /api/mode HTTP/1.1\r\nHost: localhost\r\nOrigin: https://unrelated.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", payload.len(), payload);
+        assert_eq!(send_http_raw(addr, &cross_origin).await.0, 403);
 
         // 3. POST /api/mode -> hybrid
         let payload = r#"{"strategy":"hybrid"}"#;

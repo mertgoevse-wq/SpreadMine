@@ -14,7 +14,10 @@ fn main() {
         }
     };
 
-    println!("Setting DTR=0, RTS=0 on {} and listening for 10 seconds...", port_name);
+    println!(
+        "Setting DTR=0, RTS=0 on {} and listening for 10 seconds...",
+        port_name
+    );
     let _ = port.write_data_terminal_ready(false);
     let _ = port.write_request_to_send(false);
 

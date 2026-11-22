@@ -177,3 +177,15 @@ fn test_log_line_buffer_chunks() {
     assert_eq!(lines3.len(), 1);
     assert_eq!(lines3[0], ">>> Valid blocks: 0");
 }
+
+#[test]
+fn noisy_serial_line_is_bounded_and_parsing_recovers() {
+    let mut buffer = LogLineBuffer::new();
+    assert!(buffer
+        .push_bytes(&vec![b'x'; LogLineBuffer::MAX_LINE_BYTES + 1])
+        .is_empty());
+    assert_eq!(
+        buffer.push_bytes(b"next line\n"),
+        vec!["next line".to_string()]
+    );
+}

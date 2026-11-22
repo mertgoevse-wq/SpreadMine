@@ -3,8 +3,8 @@
 //! Provides deterministic identification and role assignment for ESP32-C3 mining devices
 //! based on hardware MAC addresses and USB descriptors.
 
-use serialport::{SerialPortInfo, SerialPortType};
 use serde::{Deserialize, Serialize};
+use serialport::{SerialPortInfo, SerialPortType};
 use thiserror::Error;
 
 /// Specific errors that can occur during ESP32 device discovery.

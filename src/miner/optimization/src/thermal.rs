@@ -225,17 +225,14 @@ impl ThermalManager {
     pub fn read_temperatures(&mut self) -> Result<(), ThermalError> {
         #[cfg(target_os = "linux")]
         {
-            self.read_linux_temperatures()?;
+            self.read_linux_temperatures()
         }
         #[cfg(not(target_os = "linux"))]
         {
-            // Windows and other platforms: sensors require elevated APIs
-            // (WMI / OpenHardwareMonitor / IOCTL), which are not wired up yet.
-            // Fall back to a deterministic synthetic model so the control loop
-            // stays testable without hardware access.
-            self.simulate_temperatures();
+            // No sensor backend is implemented here. Never use invented readings
+            // for a control loop that claims to protect actual hardware.
+            Err(ThermalError::SensorUnavailable)
         }
-        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -267,28 +264,6 @@ impl ThermalManager {
             self.update_temperature(zone_id, temp)?;
         }
         Ok(())
-    }
-
-    /// Synthetic temperature model (no hardware access).
-    ///
-    /// Uses a deterministic oscillation per zone so results are reproducible
-    /// across runs.
-    fn simulate_temperatures(&mut self) {
-        let sample = self.sample_count.load(Ordering::Relaxed) as f32;
-        let updates: Vec<(u32, f32)> = self
-            .zones
-            .iter()
-            .map(|zone| {
-                let base = 45.0 + zone.zone_id as f32 * 5.0;
-                let phase = sample + zone.zone_id as f32;
-                let temp = (base + 3.0 * libm_sin(phase)).clamp(30.0, 90.0);
-                (zone.zone_id, temp)
-            })
-            .collect();
-
-        for (zone_id, temp) in updates {
-            let _ = self.update_temperature(zone_id, temp);
-        }
     }
 
     /// Current workload factor (0.0 - 1.0)
@@ -361,12 +336,6 @@ impl fmt::Display for ThermalManager {
     }
 }
 
-#[inline]
-fn libm_sin(x: f32) -> f32 {
-    // Taylor series approximation is unnecessary: f32::sin is provided by std.
-    x.sin()
-}
-
 /// Adaptive thermal controller using a PID-like algorithm
 pub struct ThermalController {
     config: ThermalConfig,
@@ -429,6 +398,17 @@ impl ThermalController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn unavailable_sensors_do_not_generate_measurements() {
+        let mut manager = ThermalManager::new(1);
+        assert!(matches!(
+            manager.read_temperatures(),
+            Err(ThermalError::SensorUnavailable)
+        ));
+        assert_eq!(manager.sample_count.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn test_thermal_manager_creation() {

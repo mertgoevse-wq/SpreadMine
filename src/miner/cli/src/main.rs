@@ -5,7 +5,7 @@
 //! Web Control Center, and interactive terminal dashboard.
 
 use anyhow::{bail, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use spreadmine_cli::coordinator::{CoordinatorConfig, MiningCoordinator};
 use spreadmine_cli::dashboard::ClusterStrategy;
 use spreadmine_cli::logger::{SessionWorkDelta, WorkLogger};
@@ -43,6 +43,12 @@ struct Cli {
 /// Arguments for running the miner and Control Center.
 #[derive(Args, Debug, Clone)]
 struct RunArgs {
+    /// CPU backend: auto supervises configured CPU profiles; sha256 enables legacy Bitcoin hashing
+    #[arg(long, value_enum, default_value_t = CpuMode::Auto)]
+    cpu_mode: CpuMode,
+    /// Legacy SHA-256 worker count (default: half the logical processors, leaving at least two free)
+    #[arg(long)]
+    threads: Option<usize>,
     /// Stratum pool URL override (omit or pass "auto" for automatic benchmark selection)
     #[arg(short, long)]
     pool: Option<String>,
@@ -74,7 +80,7 @@ struct RunArgs {
     #[arg(long, default_value = "auto")]
     strategy: String,
     /// Auto-configure newly plugged ESP32-C3 devices via NerdMiner SPIFFS/wallet sync
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     auto_provision: bool,
     /// Optional run duration in seconds (0 = run indefinitely until Ctrl+C)
     #[arg(long, default_value_t = 0)]
@@ -84,6 +90,8 @@ struct RunArgs {
 impl Default for RunArgs {
     fn default() -> Self {
         Self {
+            cpu_mode: CpuMode::Auto,
+            threads: None,
             pool: None,
             worker: "spreadmine".to_string(),
             password: "x".to_string(),
@@ -94,10 +102,39 @@ impl Default for RunArgs {
             bench_duration: 60,
             web_port: 8080,
             strategy: "auto".to_string(),
-            auto_provision: true,
+            auto_provision: false,
             duration: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CpuMode {
+    Auto,
+    Sha256,
+    Off,
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_keep_native_hashing_and_flashing_disabled() {
+        let cli = Cli::try_parse_from(["spreadmine", "run"]).unwrap();
+        let Some(Commands::Run(args)) = cli.command else {
+            panic!("run arguments missing")
+        };
+        assert_eq!(args.cpu_mode, CpuMode::Auto);
+        assert!(!args.auto_provision);
+        assert_eq!(args.threads, None);
+        assert_eq!(conservative_thread_count(12), 6);
+        assert_eq!(conservative_thread_count(2), 1);
+    }
+}
+
+fn conservative_thread_count(logical: usize) -> usize {
+    (logical / 2).min(logical.saturating_sub(2)).max(1)
 }
 
 #[derive(Subcommand, Debug)]
@@ -211,6 +248,9 @@ async fn discover_devices() -> Result<()> {
 
 /// Run the main mining loop, pool optimizer, ESP32 manager, work logger, and Web Control Center.
 async fn run_mining(args: RunArgs) -> Result<()> {
+    if args.threads == Some(0) {
+        bail!("--threads must be at least 1; use --cpu-mode off to disable CPU mining");
+    }
     let mut strategy = match ClusterStrategy::from_str_opt(&args.strategy) {
         Some(s) => s,
         None => {
@@ -244,9 +284,16 @@ async fn run_mining(args: RunArgs) -> Result<()> {
     let device_manager = Arc::new(DualEsp32Manager::new());
     Arc::clone(&device_manager).start_auto_discovery().await;
 
-    let num_threads = std::thread::available_parallelism()
+    let logical_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
+    let native_cpu = args.cpu_mode == CpuMode::Sha256;
+    let num_threads = if native_cpu {
+        args.threads
+            .unwrap_or_else(|| conservative_thread_count(logical_threads))
+    } else {
+        0
+    };
 
     let mut coord = MiningCoordinator::new(CoordinatorConfig {
         num_threads,
@@ -267,7 +314,7 @@ async fn run_mining(args: RunArgs) -> Result<()> {
     let coordinator = Arc::new(Mutex::new(coord));
     let stratum_slot: Arc<RwLock<Option<StratumClient>>> = Arc::new(RwLock::new(None));
 
-    let control = ControlCenterState::new(
+    let mut control = ControlCenterState::new(
         Arc::clone(&coordinator),
         Arc::clone(&device_manager),
         Arc::clone(&stratum_slot),
@@ -276,6 +323,8 @@ async fn run_mining(args: RunArgs) -> Result<()> {
         args.worker.clone(),
         args.password.clone(),
     );
+
+    control.cpu_autonomy_available = args.cpu_mode == CpuMode::Auto;
 
     // Run live Pool Benchmark at startup so Solo & Pool endpoints are picked automatically.
     println!("Running live Stratum pool latency benchmark...");
@@ -325,24 +374,7 @@ async fn run_mining(args: RunArgs) -> Result<()> {
         *control.custom_pool_override.write().await = Some(custom.clone());
     }
 
-    device_manager
-        .set_device_assignment(
-            WorkerRole::WorkerA,
-            &plan.worker_a_host,
-            plan.worker_a_port,
-            plan.worker_a_mode,
-            &args.address,
-        )
-        .await;
-    device_manager
-        .set_device_assignment(
-            WorkerRole::WorkerB,
-            &plan.worker_b_host,
-            plan.worker_b_port,
-            plan.worker_b_mode,
-            &args.address,
-        )
-        .await;
+    // A strategy plan is desired routing only. Serial boot telemetry supplies actual board routing.
 
     {
         let log_guard = logger.lock().unwrap();
@@ -353,6 +385,7 @@ async fn run_mining(args: RunArgs) -> Result<()> {
             serde_json::json!({
                 "wallet_address": args.address,
                 "threads": num_threads,
+                "cpu_mode": format!("{:?}", args.cpu_mode),
                 "web_port": args.web_port,
                 "auto_provision": args.auto_provision,
                 "worker_a_target": format!("{}:{} ({})", plan.worker_a_host, plan.worker_a_port, plan.worker_a_mode),
@@ -394,10 +427,12 @@ async fn run_mining(args: RunArgs) -> Result<()> {
     let stratum_events_handle = tokio::spawn(async move {
         while let Some(event) = stratum_rx.recv().await {
             let log_event = match &event {
-                spreadmine_stratum::client::StratumEvent::ShareAccepted { job_id, nonce } => Some((
-                    "share_accepted",
-                    serde_json::json!({ "job_id": job_id, "nonce": nonce }),
-                )),
+                spreadmine_stratum::client::StratumEvent::ShareAccepted { job_id, nonce } => {
+                    Some((
+                        "share_accepted",
+                        serde_json::json!({ "job_id": job_id, "nonce": nonce }),
+                    ))
+                }
                 spreadmine_stratum::client::StratumEvent::ShareRejected {
                     job_id,
                     nonce,
@@ -432,34 +467,56 @@ async fn run_mining(args: RunArgs) -> Result<()> {
     });
 
     // Start CPU worker threads
-    {
+    if native_cpu {
         let mut c = coordinator.lock().unwrap();
         c.start();
     }
 
+    let autonomy_handle = if args.cpu_mode == CpuMode::Auto {
+        let autonomy = Arc::clone(&control.autonomy);
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Err(err) = autonomy.lock().await.tick().await {
+                    warn!("CPU supervision: {}", err);
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
     if args.benchmark {
-        run_firmware_benchmark(
+        let benchmark_result = run_firmware_benchmark(
             Arc::clone(&device_manager),
             Arc::clone(&coordinator),
             args.bench_duration,
         )
-        .await?;
+        .await;
+        if let Some(handle) = autonomy_handle {
+            handle.abort();
+        }
+        if let Err(err) = control.autonomy.lock().await.stop().await {
+            warn!("CPU supervisor shutdown: {}", err);
+        }
         stratum_client.stop().await;
         stratum_handle.abort();
         stratum_events_handle.abort();
         web_handle.abort();
-        return Ok(());
+        coordinator.lock().unwrap().stop();
+        return benchmark_result;
     }
 
     // Give auto-discovery a short window to detect already-attached ESP32 boards
     tokio::time::sleep(Duration::from_millis(1200)).await;
     let initial_snap = device_manager.get_snapshot().await;
     if !initial_snap.any_connected {
-        warn!("No ESP32 devices connected yet - continuing with CPU mining & USB hot-plug auto-discovery");
+        warn!("No ESP32 devices connected yet - USB hot-plug auto-discovery remains active");
         let mut c = coordinator.lock().unwrap();
         c.dashboard_state_mut().push_log(
-            "Keine ESP32-Boards beim Start gefunden - CPU-Mining & Auto-Discovery aktiv"
-                .to_string(),
+            "Keine ESP32-Boards beim Start gefunden - USB Auto-Discovery aktiv".to_string(),
         );
     }
 
@@ -468,7 +525,7 @@ async fn run_mining(args: RunArgs) -> Result<()> {
         spawn_auto_provision_for_connected(control.clone(), allowed_roles.clone());
     }
 
-    run_dashboard_loop(
+    let dashboard_result = run_dashboard_loop(
         control.clone(),
         stratum_client.clone(),
         Arc::clone(&logger),
@@ -477,9 +534,15 @@ async fn run_mining(args: RunArgs) -> Result<()> {
         allowed_roles,
         web_addr,
     )
-    .await?;
+    .await;
 
     // Clean shutdown
+    if let Some(handle) = autonomy_handle {
+        handle.abort();
+    }
+    if let Err(err) = control.autonomy.lock().await.stop().await {
+        warn!("CPU supervisor shutdown: {}", err);
+    }
     {
         let mut c = coordinator.lock().unwrap();
         c.stop();
@@ -504,7 +567,7 @@ async fn run_mining(args: RunArgs) -> Result<()> {
     stratum_events_handle.abort();
     web_handle.abort();
 
-    Ok(())
+    dashboard_result
 }
 
 fn parse_device_filter(device_filter: &str) -> HashSet<WorkerRole> {
@@ -605,6 +668,15 @@ async fn maybe_auto_provision_role(control: &ControlCenterState, role: WorkerRol
         && !dev.firmware_version.starts_with('V')
         && dev.stats.hashrate_khs <= 0.0
         && dev.stats.block_templates == 0;
+
+    // Missing serial output is not evidence of missing firmware. Full erasure requires Flash.
+    if needs_full_flash {
+        warn!(
+            "Skipping auto-provision for {:?}: firmware not verified; use explicit flash command",
+            role
+        );
+        return;
+    }
 
     info!(
         "Auto-provisioning {:?} ({}) via {} -> {}:{} ({}, Wallet: {})",
@@ -939,14 +1011,12 @@ async fn run_dashboard_loop(
 
 fn extract_best_esp32_diff(snap: &spreadmine_device::DualEsp32Snapshot) -> Option<f64> {
     let mut best: Option<f64> = None;
-    for dev_opt in [&snap.worker_a, &snap.worker_b] {
-        if let Some(dev) = dev_opt {
-            if let Some(d) = dev.stats.last_diff_share {
-                best = Some(best.map(|b| b.max(d)).unwrap_or(d));
-            }
-            if let Ok(parsed) = dev.stats.best_difficulty.trim().parse::<f64>() {
-                best = Some(best.map(|b| b.max(parsed)).unwrap_or(parsed));
-            }
+    for dev in [&snap.worker_a, &snap.worker_b].into_iter().flatten() {
+        if let Some(d) = dev.stats.last_diff_share {
+            best = Some(best.map(|b| b.max(d)).unwrap_or(d));
+        }
+        if let Ok(parsed) = dev.stats.best_difficulty.trim().parse::<f64>() {
+            best = Some(best.map(|b| b.max(parsed)).unwrap_or(parsed));
         }
     }
     best
@@ -1015,7 +1085,10 @@ async fn flash_firmware(
         "worker_b" | "b" => vec![(WorkerRole::WorkerB, "COM6")],
         "both" | "all" => vec![(WorkerRole::WorkerA, "COM5"), (WorkerRole::WorkerB, "COM6")],
         other => {
-            bail!("Unknown device '{}'. Use worker_a, worker_b, or both", other);
+            bail!(
+                "Unknown device '{}'. Use worker_a, worker_b, or both",
+                other
+            );
         }
     };
 
@@ -1030,7 +1103,8 @@ async fn flash_firmware(
 
     let full_flash = firmware_type.trim().eq_ignore_ascii_case("nerdminer")
         || firmware_type.trim().eq_ignore_ascii_case("full");
-    let fw_path_str = file_path.unwrap_or_else(|| "firmware/nerdminer_esp32c3_full.bin".to_string());
+    let fw_path_str =
+        file_path.unwrap_or_else(|| "firmware/nerdminer_esp32c3_full.bin".to_string());
     let fw_path = Path::new(&fw_path_str);
 
     for (role, default_port) in target_roles {
@@ -1044,7 +1118,11 @@ async fn flash_firmware(
             "Flashing {:?} on {} ({}) -> {}:{} (wallet: {})...",
             role,
             port,
-            if full_flash { "full NerdMiner V2" } else { "SPIFFS config" },
+            if full_flash {
+                "full NerdMiner V2"
+            } else {
+                "SPIFFS config"
+            },
             cfg.pool_host,
             cfg.pool_port,
             cfg.btc_address
@@ -1117,7 +1195,10 @@ async fn run_benchmark(duration: u64) -> Result<()> {
         run_firmware_test(&device_manager, &mut coordinator, "NerdMiner V2", duration).await?;
 
     println!("\nBENCHMARK RESULTS:");
-    println!("  NerdMiner V2 Avg Hashrate: {:.2} KH/s", results.hashrate_khs);
+    println!(
+        "  NerdMiner V2 Avg Hashrate: {:.2} KH/s",
+        results.hashrate_khs
+    );
     println!("  Shares: {}", results.shares);
     println!("  Efficiency: {:.2}%", results.efficiency);
 
@@ -1165,9 +1246,15 @@ async fn run_firmware_test(
 
         let dashboard = coordinator.dashboard_state().render_to_string();
         print!("\x1B[H{}", dashboard);
-        println!("\n{} Benchmark: {:.0}s / {}s", firmware_name, elapsed, duration);
+        println!(
+            "\n{} Benchmark: {:.0}s / {}s",
+            firmware_name, elapsed, duration
+        );
         if samples > 0 {
-            println!("   Avg Hashrate: {:.2} KH/s", total_hashrate / samples as f64);
+            println!(
+                "   Avg Hashrate: {:.2} KH/s",
+                total_hashrate / samples as f64
+            );
             println!("   Shares: {}", total_shares);
         }
 

@@ -19,6 +19,8 @@ use tracing::{debug, error, info, warn};
 
 /// Maximum number of recent raw serial lines retained per device.
 pub const RAW_LOG_TAIL_LIMIT: usize = 20;
+/// Hide old mining rates after serial telemetry has gone quiet.
+pub const TELEMETRY_STALE_SECS: u64 = 30;
 
 /// Live telemetry state of an individual ESP32 mining device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +31,8 @@ pub struct DeviceTelemetry {
     pub connected: bool,
     pub stats: NerdMinerStats,
     pub last_seen_secs: u64,
+    #[serde(default)]
+    pub last_telemetry_secs: u64,
     pub assigned_pool: String,
     pub assigned_port: u16,
     pub assigned_mode: String,
@@ -53,6 +57,7 @@ impl DeviceTelemetry {
             connected: true,
             stats: NerdMinerStats::new(),
             last_seen_secs: now,
+            last_telemetry_secs: 0,
             assigned_pool: String::new(),
             assigned_port: 0,
             assigned_mode: String::new(),
@@ -188,10 +193,7 @@ impl DualEsp32Manager {
             let inner = self.inner.read().await;
             inner.active_readers.get(&role).map(|ctrl| {
                 ctrl.stop_flag.store(true, Ordering::SeqCst);
-                (
-                    Arc::clone(&ctrl.stopped),
-                    Arc::clone(&ctrl.stopped_notify),
-                )
+                (Arc::clone(&ctrl.stopped), Arc::clone(&ctrl.stopped_notify))
             })
         };
 
@@ -256,9 +258,8 @@ impl DualEsp32Manager {
             let telemetry = DeviceTelemetry::new(role, port.to_string(), mac.to_string());
             inner.devices.insert(role, telemetry);
         }
-        inner
-            .session_trackers
-            .insert(role, SessionTracker::default());
+        // Retain the counter baseline across a USB reconnect; a reset is detected by lower counters.
+        inner.session_trackers.entry(role).or_default();
 
         let event = DeviceEvent::DeviceConnected {
             role,
@@ -324,6 +325,9 @@ impl DualEsp32Manager {
 
         if let Some(device) = inner.devices.get_mut(&role) {
             device.last_seen_secs = now;
+            if matches!(&event, NerdMinerEvent::MiningTelemetry { .. }) {
+                device.last_telemetry_secs = now;
+            }
             device.stats.apply_event(&event);
 
             if !line.trim().is_empty() {
@@ -355,13 +359,13 @@ impl DualEsp32Manager {
                 }
                 NerdMinerEvent::Raw(_)
                 | NerdMinerEvent::TxShare(_)
-                | NerdMinerEvent::SubmitionRefused(_) => {
-                    if !line.trim().is_empty() {
-                        let _ = self.tx.send(DeviceEvent::RawLog {
-                            role,
-                            line: line.to_string(),
-                        });
-                    }
+                | NerdMinerEvent::SubmitionRefused(_)
+                    if !line.trim().is_empty() =>
+                {
+                    let _ = self.tx.send(DeviceEvent::RawLog {
+                        role,
+                        line: line.to_string(),
+                    });
                 }
                 _ => {}
             }
@@ -392,9 +396,7 @@ impl DualEsp32Manager {
         } else if trimmed.starts_with('V')
             && trimmed.len() <= 16
             && trimmed.contains('.')
-            && trimmed[1..]
-                .chars()
-                .all(|c| c.is_ascii_digit() || c == '.')
+            && trimmed[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
         {
             device.firmware_version = trimmed.to_string();
         } else if trimmed.contains("NerdMiner v2 starting") && device.firmware_version.is_empty() {
@@ -486,8 +488,9 @@ impl DualEsp32Manager {
             }
         }
 
-        let discovered = DeviceDiscovery::discover_connected_devices()
-            .map_err(|e| anyhow::anyhow!("Device discovery failed while locating {:?}: {}", role, e))?;
+        let discovered = DeviceDiscovery::discover_connected_devices().map_err(|e| {
+            anyhow::anyhow!("Device discovery failed while locating {:?}: {}", role, e)
+        })?;
 
         if let Some(dev) = discovered.into_iter().find(|d| d.role == role) {
             return Ok((dev.port_name, dev.mac_address));
@@ -562,20 +565,41 @@ impl DualEsp32Manager {
     pub async fn get_snapshot(&self) -> DualEsp32Snapshot {
         let inner = self.inner.read().await;
 
-        let worker_a = inner.devices.get(&WorkerRole::WorkerA).cloned();
-        let worker_b = inner.devices.get(&WorkerRole::WorkerB).cloned();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let fresh_snapshot = |device: &DeviceTelemetry| {
+            let mut device = device.clone();
+            if device.last_telemetry_secs == 0
+                || now.saturating_sub(device.last_telemetry_secs) > TELEMETRY_STALE_SECS
+            {
+                device.stats.hashrate_khs = 0.0;
+                device.stats.is_connected = false;
+                device.stats.is_subscribed = false;
+            }
+            device
+        };
+        let worker_a = inner.devices.get(&WorkerRole::WorkerA).map(fresh_snapshot);
+        let worker_b = inner.devices.get(&WorkerRole::WorkerB).map(fresh_snapshot);
 
         let a_connected = worker_a.as_ref().map(|w| w.connected).unwrap_or(false);
         let b_connected = worker_b.as_ref().map(|w| w.connected).unwrap_or(false);
 
         let hashrate_a = if a_connected {
-            worker_a.as_ref().map(|w| w.stats.hashrate_khs).unwrap_or(0.0)
+            worker_a
+                .as_ref()
+                .map(|w| w.stats.hashrate_khs)
+                .unwrap_or(0.0)
         } else {
             0.0
         };
 
         let hashrate_b = if b_connected {
-            worker_b.as_ref().map(|w| w.stats.hashrate_khs).unwrap_or(0.0)
+            worker_b
+                .as_ref()
+                .map(|w| w.stats.hashrate_khs)
+                .unwrap_or(0.0)
         } else {
             0.0
         };
@@ -660,7 +684,8 @@ impl DualEsp32Manager {
                     }
                 }
 
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                // Avoid repeated open attempts and control-line churn on unavailable/busy ports.
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
     }
@@ -699,11 +724,10 @@ impl DualEsp32Manager {
             return;
         }
 
-        self.register_device(role, &port_name, &mac).await;
-
         let port_clone = port_name.clone();
         let thread_stop = Arc::clone(&stop_flag);
         let (tx_line, mut rx_line) = tokio::sync::mpsc::channel::<String>(128);
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel();
 
         // Spawn blocking serial port reader thread
         let handle = std::thread::spawn(move || {
@@ -713,6 +737,7 @@ impl DualEsp32Manager {
 
             let mut port = match serialport::new(&port_clone, 115200)
                 .timeout(Duration::from_millis(200))
+                .dtr_on_open(false)
                 .open()
             {
                 Ok(p) => p,
@@ -723,8 +748,10 @@ impl DualEsp32Manager {
             };
 
             // Set DTR=0, RTS=0 to prevent unintentional reset on ESP32-C3 USB-Serial/JTAG
-            let _ = port.write_data_terminal_ready(false);
-            let _ = port.write_request_to_send(false);
+            if let Err(err) = port.write_request_to_send(false) {
+                debug!("Could not clear RTS on {}: {}", port_clone, err);
+            }
+            let _ = opened_tx.send(());
 
             let mut buffer = LogLineBuffer::new();
             let mut buf = [0u8; 1024];
@@ -755,6 +782,11 @@ impl DualEsp32Manager {
             drop(port);
         });
 
+        // Port enumeration alone is not an established telemetry connection.
+        if opened_rx.await.is_ok() && !stop_flag.load(Ordering::Acquire) {
+            self.register_device(role, &port_name, &mac).await;
+        }
+
         // Async loop to process lines from the reader thread
         while let Some(line) = rx_line.recv().await {
             if stop_flag.load(Ordering::Acquire) {
@@ -780,6 +812,31 @@ impl DualEsp32Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stale_telemetry_does_not_report_an_active_mining_rate() {
+        let manager = DualEsp32Manager::new();
+        manager
+            .register_device(WorkerRole::WorkerA, "COM_MOCK", "")
+            .await;
+        manager
+            .feed_line(
+                WorkerRole::WorkerA,
+                ">>> Completed 1 share(s), 1000 Khashes, avg. hashrate 211.50 KH/s",
+            )
+            .await;
+        {
+            let mut inner = manager.inner.write().await;
+            let device = inner.devices.get_mut(&WorkerRole::WorkerA).unwrap();
+            device.last_telemetry_secs = device
+                .last_telemetry_secs
+                .saturating_sub(TELEMETRY_STALE_SECS + 1);
+        }
+        let snapshot = manager.get_snapshot().await;
+        assert!(snapshot.any_connected); // USB availability is distinct from fresh mining telemetry.
+        assert_eq!(snapshot.combined_hashrate_khs, 0.0);
+        assert_eq!(snapshot.total_khashes, 1000);
+    }
 
     #[tokio::test]
     async fn test_provision_with_mock_flasher_pauses_updates_and_resumes() {
@@ -833,14 +890,20 @@ mod tests {
 
         let mgr_check = Arc::clone(&manager);
         let out = manager
-            .provision_with_flasher(WorkerRole::WorkerA, cfg.clone(), "Solo", false, move |port| {
-                let mgr_inner = Arc::clone(&mgr_check);
-                async move {
-                    assert_eq!(port, "COM_MOCK_99");
-                    assert!(mgr_inner.is_role_paused(WorkerRole::WorkerA).await);
-                    Ok("mock flash ok".to_string())
-                }
-            })
+            .provision_with_flasher(
+                WorkerRole::WorkerA,
+                cfg.clone(),
+                "Solo",
+                false,
+                move |port| {
+                    let mgr_inner = Arc::clone(&mgr_check);
+                    async move {
+                        assert_eq!(port, "COM_MOCK_99");
+                        assert!(mgr_inner.is_role_paused(WorkerRole::WorkerA).await);
+                        Ok("mock flash ok".to_string())
+                    }
+                },
+            )
             .await
             .expect("Mock provision should succeed");
 
