@@ -1,0 +1,28 @@
+[package]
+name = "spreadmine-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Native SHA-256d mining engine with Intel SHA-NI acceleration"
+license = "MIT"
+repository = "https://github.com/mertgoevse-wq/SpreadMine"
+categories = ["cryptography", "bitcoin", "mining"]
+keywords = ["sha256", "bitcoin", "mining", "sha-ni", "simd"]
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+sha2 = { workspace = true }
+raw-cpuid = { version = "11", optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+criterion = { workspace = true }
+hex = "0.4"
+bitcoin = { workspace = true, features = ["serde", "rand"] }
+
+[features]
+default = ["std", "sha-ni"]
+std = []
+# SIMD features
+sha-ni = ["raw-cpuid"]
+avx2 = []
+sse41 = []
