@@ -1,0 +1,28 @@
+{
+  "enabled": false,
+  "miner_path": "tools/xmrig/xmrig.exe",
+  "electricity_eur_kwh": 0.0,
+  "max_cpu_percent": 50,
+  "allow_unpriced": true,
+  "min_run_secs": 900,
+  "switch_gain_percent": 10.0,
+  "quote_max_age_secs": 600,
+  "api_port": 18088,
+  "profiles": [
+    {
+      "id": "moneroocean-xmr",
+      "coin": "MULTI → XMR",
+      "algorithm": "",
+      "pool": "gulf.moneroocean.stream:20128",
+      "user": "YOUR_PUBLIC_MONERO_RECEIVE_ADDRESS",
+      "password": "spreadmine-cpu",
+      "tls": true,
+      "pool_managed": true,
+      "fee_percent": 1.0,
+      "hashrate_hs": 0.0,
+      "power_watts": 0.0,
+      "quote": null,
+      "quote_url": null
+    }
+  ]
+}

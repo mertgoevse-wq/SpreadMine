@@ -143,6 +143,53 @@ impl Target {
         compact.to_target()
     }
 
+    /// Create a target from a pool/network difficulty (`65535 * 256^26 / difficulty`)
+    ///
+    /// Clamps `difficulty <= 0.0`, `NaN`, or targets overflowing 256 bits to `[0xff; 32]`.
+    pub fn from_difficulty(difficulty: f64) -> Self {
+        if difficulty.is_nan() || difficulty <= 0.0 {
+            return Self { bytes: [0xff; 32] };
+        }
+
+        // Diff-1 target = 0x00ffff * 2^208 = 65535.0 * 256^26
+        let mut diff1_target = 65535.0_f64;
+        for _ in 0..26 {
+            diff1_target *= 256.0;
+        }
+
+        let mut two_256 = 1.0_f64;
+        for _ in 0..32 {
+            two_256 *= 256.0;
+        }
+
+        let val = diff1_target / difficulty;
+        if !val.is_finite() || val >= two_256 {
+            return Self { bytes: [0xff; 32] };
+        }
+
+        // Extract 32 big-endian bytes starting at 256^31
+        let mut place = 1.0_f64;
+        for _ in 0..31 {
+            place *= 256.0;
+        }
+
+        let mut bytes = [0u8; 32];
+        let mut rem = val;
+        for byte in &mut bytes {
+            if rem >= place {
+                let q = ((rem / place) as u32).min(255) as u8;
+                *byte = q;
+                rem -= (q as f64) * place;
+                if rem < 0.0 {
+                    rem = 0.0;
+                }
+            }
+            place /= 256.0;
+        }
+
+        Self { bytes }
+    }
+
     /// Get the maximum target (difficulty 1)
     /// nbits = 0x1d00ffff
     pub const fn max() -> Self {
@@ -313,5 +360,40 @@ mod tests {
         hash_bytes.copy_from_slice(&genesis_hash);
 
         assert!(target.meets_target(&hash_bytes));
+    }
+
+    #[test]
+    fn test_from_difficulty_1() {
+        let target = Target::from_difficulty(1.0);
+        assert_eq!(target, Target::max());
+    }
+
+    #[test]
+    fn test_from_difficulty_fractional_0_001() {
+        let target = Target::from_difficulty(0.001);
+        let max = Target::max();
+        // Difficulty 0.001 target is 1000x larger than diff 1.0 target
+        assert!(target.to_f64() > max.to_f64() * 999.0);
+        assert!(target.to_f64() < max.to_f64() * 1001.0);
+        // 65535 / 0.001 = 65535000 = 0x03e7fc18 at bytes[2..6]
+        assert_eq!(&target.bytes[0..6], &[0x00, 0x00, 0x03, 0xe7, 0xfc, 0x18]);
+    }
+
+    #[test]
+    fn test_from_difficulty_1000() {
+        let target = Target::from_difficulty(1000.0);
+        let max = Target::max();
+        // Difficulty 1000.0 target is 1/1000th of diff 1.0 target
+        let ratio = max.to_f64() / target.to_f64();
+        assert!((ratio - 1000.0).abs() < 1e-6, "ratio was {}", ratio);
+        assert_eq!(&target.bytes[0..6], &[0x00, 0x00, 0x00, 0x00, 0x00, 0x41]);
+    }
+
+    #[test]
+    fn test_from_difficulty_clamping() {
+        assert_eq!(Target::from_difficulty(0.0), Target::min());
+        assert_eq!(Target::from_difficulty(-1.0), Target::min());
+        assert_eq!(Target::from_difficulty(f64::NAN), Target::min());
+        assert_eq!(Target::from_difficulty(1e-20), Target::min());
     }
 }

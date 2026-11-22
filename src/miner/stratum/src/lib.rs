@@ -8,5 +8,6 @@
 extern crate std;
 
 pub mod client;
+pub mod optimizer;
 pub mod protocol;
 pub mod server;

@@ -419,6 +419,69 @@ pub fn sha256d_midstate_sha_ni(midstate: &Midstate, w_block2: &[u32; 16]) -> [u3
     }
 }
 
+#[inline(always)]
+fn build_block2_words(tail: &HeaderTail) -> [u32; 16] {
+    let mut w_block2 = [0u32; 16];
+    w_block2[0] = u32::from_be_bytes([tail.bytes[0], tail.bytes[1], tail.bytes[2], tail.bytes[3]]);
+    w_block2[1] = u32::from_be_bytes([tail.bytes[4], tail.bytes[5], tail.bytes[6], tail.bytes[7]]);
+    w_block2[2] =
+        u32::from_be_bytes([tail.bytes[8], tail.bytes[9], tail.bytes[10], tail.bytes[11]]);
+    // w_block2[3] holds the nonce (updated per iteration)
+    w_block2[4] = 0x80000000;
+    w_block2[15] = 0x00000280;
+    w_block2
+}
+
+#[inline(always)]
+fn check_outer_state_candidate(
+    nonce: u32,
+    index: u32,
+    outer_state: &[u32; 8],
+    target_words: &[u32; 8],
+) -> Option<HashResult> {
+    // Convert SHA-256 state words to 256-bit big-endian Bitcoin hash order
+    let mut hash_be_words = [0u32; 8];
+    for j in 0..8 {
+        hash_be_words[j] = outer_state[7 - j].swap_bytes();
+    }
+
+    if hash_meets_target_scalar(&hash_be_words, target_words) {
+        let mut hash = [0u8; 32];
+        for (j, &word) in hash_be_words.iter().enumerate() {
+            hash[j * 4..j * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        return Some(HashResult {
+            nonce,
+            hash,
+            hashes_computed: (index as u64) + 1,
+        });
+    }
+
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+unsafe fn scan_nonces_sha_ni_inner(
+    work: &WorkUnit,
+    start_nonce: u32,
+    count: u32,
+) -> Option<HashResult> {
+    let mut w_block2 = build_block2_words(&work.tail);
+
+    for i in 0..count {
+        let nonce = start_nonce.wrapping_add(i);
+        w_block2[3] = nonce.swap_bytes();
+
+        let outer_state = sha256d_midstate_sha_ni_inner(&work.midstate, &w_block2);
+        if let Some(res) = check_outer_state_candidate(nonce, i, &outer_state, &work.target_words) {
+            return Some(res);
+        }
+    }
+
+    None
+}
+
 /// Scan nonce range with SHA-NI implementation
 #[cfg(target_arch = "x86_64")]
 pub fn scan_nonces_sha_ni(work: &WorkUnit, start_nonce: u32, count: u32) -> Option<HashResult> {
@@ -426,80 +489,20 @@ pub fn scan_nonces_sha_ni(work: &WorkUnit, start_nonce: u32, count: u32) -> Opti
         return scan_nonces_scalar(work, start_nonce, count);
     }
 
-    let tail = &work.tail;
-    let mut w_block2 = [0u32; 16];
-    w_block2[0] = u32::from_be_bytes([tail.bytes[0], tail.bytes[1], tail.bytes[2], tail.bytes[3]]);
-    w_block2[1] = u32::from_be_bytes([tail.bytes[4], tail.bytes[5], tail.bytes[6], tail.bytes[7]]);
-    // w_block2[2] holds the nonce and is updated per iteration
-    w_block2[3] = u32::from_be_bytes([
-        tail.bytes[12],
-        tail.bytes[13],
-        tail.bytes[14],
-        tail.bytes[15],
-    ]);
-    w_block2[4] = 0x80000000;
-    w_block2[15] = 0x00000280;
-
-    for i in 0..count {
-        let nonce = start_nonce.wrapping_add(i);
-        w_block2[2] = nonce.swap_bytes();
-
-        let outer_state = sha256d_midstate_sha_ni(&work.midstate, &w_block2);
-
-        if hash_meets_target_scalar(&outer_state, &work.target_words) {
-            let mut hash = [0u8; 32];
-            for j in 0..8 {
-                hash[j * 4] = (outer_state[j] >> 24) as u8;
-                hash[j * 4 + 1] = (outer_state[j] >> 16) as u8;
-                hash[j * 4 + 2] = (outer_state[j] >> 8) as u8;
-                hash[j * 4 + 3] = outer_state[j] as u8;
-            }
-            return Some(HashResult {
-                nonce,
-                hash,
-                hashes_computed: (i as u64) + 1,
-            });
-        }
-    }
-
-    None
+    unsafe { scan_nonces_sha_ni_inner(work, start_nonce, count) }
 }
 
 /// Scan nonce range with scalar implementation
 pub fn scan_nonces_scalar(work: &WorkUnit, start_nonce: u32, count: u32) -> Option<HashResult> {
-    let tail = &work.tail;
-    let mut w_block2 = [0u32; 16];
-    w_block2[0] = u32::from_be_bytes([tail.bytes[0], tail.bytes[1], tail.bytes[2], tail.bytes[3]]);
-    w_block2[1] = u32::from_be_bytes([tail.bytes[4], tail.bytes[5], tail.bytes[6], tail.bytes[7]]);
-    // w_block2[2] holds the nonce and is updated per iteration
-    w_block2[3] = u32::from_be_bytes([
-        tail.bytes[12],
-        tail.bytes[13],
-        tail.bytes[14],
-        tail.bytes[15],
-    ]);
-    w_block2[4] = 0x80000000;
-    w_block2[15] = 0x00000280;
+    let mut w_block2 = build_block2_words(&work.tail);
 
     for i in 0..count {
         let nonce = start_nonce.wrapping_add(i);
-        w_block2[2] = nonce.swap_bytes();
+        w_block2[3] = nonce.swap_bytes();
 
         let outer_state = sha256d_midstate_words(&work.midstate, &w_block2);
-
-        if hash_meets_target_scalar(&outer_state, &work.target_words) {
-            let mut hash = [0u8; 32];
-            for j in 0..8 {
-                hash[j * 4] = (outer_state[j] >> 24) as u8;
-                hash[j * 4 + 1] = (outer_state[j] >> 16) as u8;
-                hash[j * 4 + 2] = (outer_state[j] >> 8) as u8;
-                hash[j * 4 + 3] = outer_state[j] as u8;
-            }
-            return Some(HashResult {
-                nonce,
-                hash,
-                hashes_computed: (i as u64) + 1,
-            });
+        if let Some(res) = check_outer_state_candidate(nonce, i, &outer_state, &work.target_words) {
+            return Some(res);
         }
     }
 
@@ -676,5 +679,32 @@ mod tests {
         assert!(target.meets_target(&hash_low));
         assert!(!target.meets_target(&hash_high));
         assert!(target.meets_target(&target.bytes)); // Equal should pass
+    }
+
+    #[test]
+    fn test_genesis_block_mining_scan() {
+        let genesis_header: [u8; 80] = [
+            0x01, 0x00, 0x00, 0x00, // Version: 1
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, // PrevHash
+            0x3b, 0xa3, 0xed, 0xfd, 0x7a, 0x7b, 0x12, 0xb2, 0x7a, 0xc7, 0x2c, 0x3e, 0x67, 0x76,
+            0x8f, 0x61, 0x7f, 0xc8, 0x1b, 0xc3, 0x88, 0x8a, 0x51, 0x32, 0x3a, 0x9f, 0xb8, 0xaa,
+            0x4b, 0x1e, 0x5e, 0x4a, // MerkleRoot
+            0x29, 0xab, 0x5f, 0x49, // Time
+            0xff, 0xff, 0x00, 0x1d, // Bits
+            0x00, 0x00, 0x00, 0x00, // Nonce placeholder
+        ];
+
+        let work = WorkUnit::new(&genesis_header, Target::max());
+        let res = scan_nonces_scalar(&work, 2083236890, 10)
+            .expect("Genesis block nonce 2083236893 should be found");
+
+        assert_eq!(res.nonce, 2083236893);
+        assert_eq!(
+            hex::encode(res.hash),
+            "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
+        );
+        assert!(work.target.meets_target(&res.hash));
     }
 }

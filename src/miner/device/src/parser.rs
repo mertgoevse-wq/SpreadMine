@@ -71,12 +71,24 @@ impl NerdMinerStats {
                 self.shares = *shares;
                 self.khashes = *khashes;
                 self.hashrate_khs = *hashrate_khs;
+                if *hashrate_khs > 0.0 {
+                    self.is_wifi_connected = true;
+                    if self.block_templates > 0 {
+                        self.is_connected = true;
+                        self.is_subscribed = true;
+                    }
+                }
             }
             NerdMinerEvent::ValidBlocks(valids) => {
                 self.valid_blocks = *valids;
             }
             NerdMinerEvent::BlockTemplates(templates) => {
                 self.block_templates = *templates;
+                if *templates > 0 {
+                    self.is_wifi_connected = true;
+                    self.is_connected = true;
+                    self.is_subscribed = true;
+                }
             }
             NerdMinerEvent::BestDifficulty(diff) => {
                 self.best_difficulty = diff.clone();
@@ -107,7 +119,9 @@ impl NerdMinerStats {
             NerdMinerEvent::ValidBlockFound => {
                 self.valid_blocks = self.valid_blocks.saturating_add(1);
             }
-            NerdMinerEvent::SubmitionRefused(_) | NerdMinerEvent::TxShare(_) | NerdMinerEvent::Raw(_) => {}
+            NerdMinerEvent::SubmitionRefused(_)
+            | NerdMinerEvent::TxShare(_)
+            | NerdMinerEvent::Raw(_) => {}
         }
     }
 }
@@ -120,7 +134,8 @@ impl NerdMinerParser {
         let trimmed = line.trim();
 
         // Check for special events first
-        if trimmed == "CONGRATULATIONS! Valid block found" || trimmed.contains("Valid block found") {
+        if trimmed == "CONGRATULATIONS! Valid block found" || trimmed.contains("Valid block found")
+        {
             return NerdMinerEvent::ValidBlockFound;
         }
 
@@ -270,6 +285,8 @@ pub struct LogLineBuffer {
 }
 
 impl LogLineBuffer {
+    /// A malformed/noisy serial stream must not grow memory without a newline.
+    pub const MAX_LINE_BYTES: usize = 16 * 1024;
     pub fn new() -> Self {
         Self { buffer: Vec::new() }
     }
@@ -281,6 +298,9 @@ impl LogLineBuffer {
 
         while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
             let mut line_bytes: Vec<u8> = self.buffer.drain(..=pos).collect();
+            if line_bytes.len() > Self::MAX_LINE_BYTES {
+                continue;
+            }
             if line_bytes.last() == Some(&b'\n') {
                 line_bytes.pop();
             }
@@ -290,6 +310,10 @@ impl LogLineBuffer {
             if let Ok(line) = String::from_utf8(line_bytes) {
                 lines.push(line);
             }
+        }
+
+        if self.buffer.len() > Self::MAX_LINE_BYTES {
+            self.buffer.clear();
         }
 
         lines

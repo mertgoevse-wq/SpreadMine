@@ -33,6 +33,7 @@ yarn-error.log*
 
 # Rust
 Cargo.lock
+!Cargo.lock
 **/target/
 
 # IDE
@@ -66,6 +67,9 @@ coverage/
 # Benchmark outputs
 benchmarks/results/
 *.json
+!config/autonomy.example.json
+config/*.local.json
+tools/
 *.csv
 
 # Miner specific
@@ -75,6 +79,8 @@ wallet.dat
 *.key
 *.crt
 firmware_backup/
+firmware/*.bin
+!firmware/spiffs_template_4k.bin
 
 # Temporary files
 tmp/

@@ -5,7 +5,9 @@ use tokio::time::sleep;
 use bitcoin::hashes::Hash;
 use bitcoin::{BlockHash, CompactTarget, Target};
 use spreadmine_stratum::client::{StratumClient, StratumClientConfig, StratumEvent};
-use spreadmine_stratum::server::{MiningJob, StratumServer, StratumServerConfig, StratumServerEvent};
+use spreadmine_stratum::server::{
+    MiningJob, StratumServer, StratumServerConfig, StratumServerEvent,
+};
 
 #[tokio::test]
 async fn test_stratum_e2e_connection_and_share_submission() {
@@ -20,6 +22,9 @@ async fn test_stratum_e2e_connection_and_share_submission() {
     let server_config = StratumServerConfig {
         listen_addr: format!("127.0.0.1:{}", port),
         job_broadcast_interval: 1,
+        default_difficulty: 1e-12,
+        min_difficulty: 1e-12,
+        max_difficulty: 1e-12,
         ..Default::default()
     };
     let (server, mut server_rx) = StratumServer::new(server_config);
@@ -29,7 +34,9 @@ async fn test_stratum_e2e_connection_and_share_submission() {
     let test_job = MiningJob {
         job_id: "job_alpha_01".to_string(),
         prev_hash: BlockHash::all_zeros(),
-        coinbase1: "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff".to_string(),
+        coinbase1:
+            "01000000010000000000000000000000000000000000000000000000000000000000000000ffffffff"
+                .to_string(),
         coinbase2: "ffffffff0100f2052a01000000434104".to_string(),
         merkle_branch: vec![],
         version: 2,
@@ -97,14 +104,24 @@ async fn test_stratum_e2e_connection_and_share_submission() {
         }
     }
 
-    assert!(connected, "Client should successfully connect and authorize");
+    assert!(
+        connected,
+        "Client should successfully connect and authorize"
+    );
     assert!(job_received, "Client should receive the mining job");
 
     // Verify extranonce assignments
     let extranonce1 = client.extranonce1().await;
-    assert!(extranonce1.is_some(), "Extranonce1 should be set after subscription");
+    assert!(
+        extranonce1.is_some(),
+        "Extranonce1 should be set after subscription"
+    );
     let extranonce2_size = client.extranonce2_size().await;
-    assert_eq!(extranonce2_size, Some(4), "Extranonce2 size should be 4 bytes");
+    assert_eq!(
+        extranonce2_size,
+        Some(4),
+        "Extranonce2 size should be 4 bytes"
+    );
 
     // 5. Submit valid share
     let submit_res = client
@@ -116,7 +133,11 @@ async fn test_stratum_e2e_connection_and_share_submission() {
         )
         .await;
 
-    assert!(submit_res.is_ok(), "Share submission should succeed: {:?}", submit_res.err());
+    assert!(
+        submit_res.is_ok(),
+        "Share submission should succeed: {:?}",
+        submit_res.err()
+    );
 
     // 6. Verify server received and validated the share
     let mut server_share_received = false;
@@ -131,7 +152,10 @@ async fn test_stratum_e2e_connection_and_share_submission() {
             break;
         }
     }
-    assert!(server_share_received, "Server should have emitted ShareSubmitted event");
+    assert!(
+        server_share_received,
+        "Server should have emitted ShareSubmitted event"
+    );
 
     // 7. Graceful shutdown
     client.stop().await;

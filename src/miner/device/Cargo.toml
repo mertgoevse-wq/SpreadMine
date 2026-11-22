@@ -9,8 +9,10 @@ categories = ["embedded", "mining", "hardware"]
 keywords = ["esp32", "nerdminer", "serial", "cdc-acm", "stratum"]
 
 [dependencies]
+anyhow = { workspace = true }
 serialport = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }

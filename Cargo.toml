@@ -19,7 +19,9 @@ serde_json = "1.0"
 hex = "0.4"
 tokio = { version = "1.0", features = ["full"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serialport = "4.7"
+clap = { version = "4.5", features = ["derive"] }
 
 # Cryptography
 sha2 = "0.10"

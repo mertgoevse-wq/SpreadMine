@@ -18,6 +18,8 @@ tokio-rustls = { workspace = true, optional = true }
 bitcoin = { workspace = true }
 async-trait = { workspace = true }
 rand = { workspace = true }
+hex = { workspace = true }
+spreadmine-engine = { path = "../engine" }
 webpki-roots = { version = "0.26", optional = true }
 
 [dev-dependencies]

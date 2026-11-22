@@ -149,3 +149,46 @@ fn test_discover_from_ports() {
     assert_eq!(devices[0].role, WorkerRole::WorkerA);
     assert_eq!(devices[1].role, WorkerRole::WorkerB);
 }
+
+#[test]
+fn test_discover_from_ports_assigns_unknown_boards_to_unassigned_slots() {
+    let make_esp32_port = |name: &str, serial: &str| SerialPortInfo {
+        port_name: name.to_string(),
+        port_type: SerialPortType::UsbPort(UsbPortInfo {
+            vid: 0x303a,
+            pid: 0x1001,
+            serial_number: Some(serial.to_string()),
+            manufacturer: Some("Espressif".to_string()),
+            product: Some("USB JTAG/serial debug unit".to_string()),
+        }),
+    };
+
+    // Two brand-new boards with unknown MACs get WorkerA then WorkerB; a third stays Unknown
+    let devices = DeviceDiscovery::discover_from_ports(vec![
+        make_esp32_port("COM7", "AA:BB:CC:DD:EE:01"),
+        make_esp32_port("COM8", "AA:BB:CC:DD:EE:02"),
+        make_esp32_port("COM9", "AA:BB:CC:DD:EE:03"),
+    ]);
+    assert_eq!(devices.len(), 3);
+    assert_eq!(devices[0].role, WorkerRole::WorkerA);
+    assert_eq!(devices[1].role, WorkerRole::WorkerB);
+    assert_eq!(devices[2].role, WorkerRole::Unknown);
+
+    // Unknown board listed BEFORE known WorkerA gets WorkerB (not WorkerA)
+    let devices2 = DeviceDiscovery::discover_from_ports(vec![
+        make_esp32_port("COM4", "11:22:33:44:55:66"),
+        make_esp32_port("COM5", "98:C3:77:46:10:60"),
+    ]);
+    assert_eq!(devices2.len(), 2);
+    assert_eq!(devices2[0].role, WorkerRole::WorkerB);
+    assert_eq!(devices2[1].role, WorkerRole::WorkerA);
+
+    // Unknown board with known WorkerB gets WorkerA
+    let devices3 = DeviceDiscovery::discover_from_ports(vec![
+        make_esp32_port("COM6", "98:C3:77:45:B3:C0"),
+        make_esp32_port("COM10", "22:33:44:55:66:77"),
+    ]);
+    assert_eq!(devices3.len(), 2);
+    assert_eq!(devices3[0].role, WorkerRole::WorkerB);
+    assert_eq!(devices3[1].role, WorkerRole::WorkerA);
+}

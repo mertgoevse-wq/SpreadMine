@@ -3,8 +3,8 @@
 //! Provides deterministic identification and role assignment for ESP32-C3 mining devices
 //! based on hardware MAC addresses and USB descriptors.
 
-use serialport::{SerialPortInfo, SerialPortType};
 use serde::{Deserialize, Serialize};
+use serialport::{SerialPortInfo, SerialPortType};
 use thiserror::Error;
 
 /// Specific errors that can occur during ESP32 device discovery.
@@ -55,6 +55,9 @@ impl DeviceDiscovery {
     pub const CH340_PID: u16 = 0x7523;
     pub const CH9102_PID: u16 = 0x55d4;
 
+    /// FTDI USB to UART bridge
+    pub const FTDI_VID: u16 = 0x0403;
+
     /// Canonical MAC address for Worker A (ESP32-C3 Super Mini #1)
     pub const WORKER_A_MAC: &'static str = "98:C3:77:46:10:60";
     /// Canonical MAC address for Worker B (ESP32-C3 Super Mini #2)
@@ -78,13 +81,10 @@ impl DeviceDiscovery {
     }
 
     /// Checks whether the given USB VID/PID pair corresponds to an ESP32 device or bridge.
-    pub fn is_esp32_device(vid: u16, pid: u16) -> bool {
+    pub fn is_esp32_device(vid: u16, _pid: u16) -> bool {
         matches!(
-            (vid, pid),
-            (Self::ESPRESSIF_VID, Self::ESP32_C3_JTAG_PID)
-                | (Self::CP210X_VID, Self::CP2102_PID)
-                | (Self::WCH_VID, Self::CH340_PID)
-                | (Self::WCH_VID, Self::CH9102_PID)
+            vid,
+            Self::ESPRESSIF_VID | Self::CP210X_VID | Self::WCH_VID | Self::FTDI_VID
         )
     }
 
@@ -119,11 +119,30 @@ impl DeviceDiscovery {
     }
 
     /// Filters and maps a list of serial ports to discovered ESP32 devices.
+    ///
+    /// Preserves deterministic MAC-based assignments for known Worker A/B boards and
+    /// dynamically assigns any remaining `Unknown` ESP32 devices to unassigned `WorkerA`
+    /// then `WorkerB` slots.
     pub fn discover_from_ports(ports: Vec<SerialPortInfo>) -> Vec<DiscoveredEsp32> {
-        ports
-            .iter()
-            .filter_map(Self::parse_port_info)
-            .collect()
+        let mut devices: Vec<DiscoveredEsp32> =
+            ports.iter().filter_map(Self::parse_port_info).collect();
+
+        let mut has_worker_a = devices.iter().any(|d| d.role == WorkerRole::WorkerA);
+        let mut has_worker_b = devices.iter().any(|d| d.role == WorkerRole::WorkerB);
+
+        for dev in &mut devices {
+            if dev.role == WorkerRole::Unknown {
+                if !has_worker_a {
+                    dev.role = WorkerRole::WorkerA;
+                    has_worker_a = true;
+                } else if !has_worker_b {
+                    dev.role = WorkerRole::WorkerB;
+                    has_worker_b = true;
+                }
+            }
+        }
+
+        devices
     }
 
     /// Scans available system serial ports and returns all detected ESP32 devices.

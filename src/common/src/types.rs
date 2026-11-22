@@ -94,7 +94,7 @@ mod tests {
             start_time: 0,
             ..Default::default()
         };
-                              // Just test it doesn't panic
+        // Just test it doesn't panic
         let _ = stats.hashrate();
     }
 }

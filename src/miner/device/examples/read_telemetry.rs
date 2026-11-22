@@ -1,5 +1,5 @@
-use std::time::{Duration, Instant};
 use spreadmine_device::parser::{LogLineBuffer, NerdMinerParser};
+use std::time::{Duration, Instant};
 
 fn test_read(port_name: &str, baud_rate: u32) {
     println!("--- Testing {} at {} baud ---", port_name, baud_rate);
@@ -43,7 +43,10 @@ fn test_read(port_name: &str, baud_rate: u32) {
             }
         }
     }
-    println!("Finished listening on {}. Received {} lines.", port_name, lines_count);
+    println!(
+        "Finished listening on {}. Received {} lines.",
+        port_name, lines_count
+    );
 }
 
 fn main() {

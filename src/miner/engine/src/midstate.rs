@@ -1,13 +1,11 @@
 //! Midstate Optimization for Bitcoin Mining
 //!
 //! The Bitcoin block header is 80 bytes. The first 64 bytes (version, prevhash,
-//! merkle_root) are fixed for a given work unit. Only the last 16 bytes
-//! (ntime, nbits, nonce) change during mining.
+//! merkle_root[0..28]) are fixed for a given work unit. Only the last 16 bytes
+//! (merkle_root[28..32], ntime, nbits, nonce) are in block 2 during mining.
 //!
-//! We precompute the SHA-256 midstate after processing the first 64 bytes,
-//! then only need to process the tail + outer hash per nonce.
-
-use sha2::{Digest, Sha256};
+//! We precompute the SHA-256 midstate after compressing the first 64-byte block
+//! (without padding), then only need to compress the second 64-byte block + outer hash per nonce.
 
 /// SHA-256 midstate (8 x 32-bit words = 32 bytes)
 /// This is the internal state after processing the first 64-byte block
@@ -78,22 +76,21 @@ impl Default for Midstate {
 /// * `header_first_64` - First 64 bytes of the 80-byte block header
 ///
 /// # Returns
-/// The SHA-256 midstate after processing the first block
+/// The SHA-256 midstate after compressing the first 64-byte block without padding
 pub fn compute_midstate(header_first_64: &[u8; 64]) -> Midstate {
-    let mut hasher = Sha256::new();
-    hasher.update(header_first_64);
-    let result = hasher.finalize();
-
-    let mut state = [0u32; 8];
-    for i in 0..8 {
-        state[i] = u32::from_be_bytes([
-            result[i * 4],
-            result[i * 4 + 1],
-            result[i * 4 + 2],
-            result[i * 4 + 3],
+    let mut w_block1 = [0u32; 16];
+    for (i, word) in w_block1.iter_mut().enumerate() {
+        let base = i * 4;
+        *word = u32::from_be_bytes([
+            header_first_64[base],
+            header_first_64[base + 1],
+            header_first_64[base + 2],
+            header_first_64[base + 3],
         ]);
     }
 
+    let mut state = crate::sha256d::SHA256_IV;
+    crate::sha256d::sha256_compress_words(&mut state, &w_block1);
     Midstate { state }
 }
 
@@ -103,8 +100,9 @@ pub fn compute_midstate_from_header(header: &[u8; 80]) -> Midstate {
     compute_midstate(&first_64)
 }
 
-/// The "tail" of the block header - last 16 bytes that change during mining
-/// Contains: ntime (4), nbits (4), nonce (4), padding (4)
+/// The "tail" of the block header - last 16 bytes (bytes 64..80) that enter SHA-256 block 2
+/// Layout: `0..4` merkle_root_tail (header 64..68), `4..8` ntime (68..72),
+/// `8..12` nbits (72..76), `12..16` nonce (76..80).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeaderTail {
     /// Bytes 64-79 of the 80-byte header
@@ -119,35 +117,50 @@ impl HeaderTail {
         Self { bytes }
     }
 
-    /// Create with specific ntime, nbits, nonce
-    /// All values in little-endian as they appear in the header
-    pub fn new(ntime: u32, nbits: u32, nonce: u32) -> Self {
+    /// Create from all four tail components
+    pub fn from_parts(merkle_tail: [u8; 4], ntime: u32, nbits: u32, nonce: u32) -> Self {
         let mut bytes = [0u8; 16];
-        bytes[0..4].copy_from_slice(&ntime.to_le_bytes());
-        bytes[4..8].copy_from_slice(&nbits.to_le_bytes());
-        bytes[8..12].copy_from_slice(&nonce.to_le_bytes());
-        // bytes[12..16] remain zero (padding handled in SHA-256)
+        bytes[0..4].copy_from_slice(&merkle_tail);
+        bytes[4..8].copy_from_slice(&ntime.to_le_bytes());
+        bytes[8..12].copy_from_slice(&nbits.to_le_bytes());
+        bytes[12..16].copy_from_slice(&nonce.to_le_bytes());
         Self { bytes }
     }
 
-    /// Update nonce in the tail
+    /// Create with specific ntime, nbits, nonce (merkle_root_tail bytes 0..4 set to zero)
+    /// All values in little-endian as they appear in the header
+    pub fn new(ntime: u32, nbits: u32, nonce: u32) -> Self {
+        Self::from_parts([0u8; 4], ntime, nbits, nonce)
+    }
+
+    /// Update nonce in the tail (bytes 12..16)
     pub fn set_nonce(&mut self, nonce: u32) {
-        self.bytes[8..12].copy_from_slice(&nonce.to_le_bytes());
+        self.bytes[12..16].copy_from_slice(&nonce.to_le_bytes());
     }
 
-    /// Get current nonce
+    /// Get merkle root tail (bytes 0..4, header 64..68)
+    pub fn merkle_tail(&self) -> [u8; 4] {
+        [self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3]]
+    }
+
+    /// Get current nonce (bytes 12..16)
     pub fn nonce(&self) -> u32 {
-        u32::from_le_bytes([self.bytes[8], self.bytes[9], self.bytes[10], self.bytes[11]])
+        u32::from_le_bytes([
+            self.bytes[12],
+            self.bytes[13],
+            self.bytes[14],
+            self.bytes[15],
+        ])
     }
 
-    /// Get ntime
+    /// Get ntime (bytes 4..8)
     pub fn ntime(&self) -> u32 {
-        u32::from_le_bytes([self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3]])
+        u32::from_le_bytes([self.bytes[4], self.bytes[5], self.bytes[6], self.bytes[7]])
     }
 
-    /// Get nbits
+    /// Get nbits (bytes 8..12)
     pub fn nbits(&self) -> u32 {
-        u32::from_le_bytes([self.bytes[4], self.bytes[5], self.bytes[6], self.bytes[7]])
+        u32::from_le_bytes([self.bytes[8], self.bytes[9], self.bytes[10], self.bytes[11]])
     }
 }
 
@@ -177,9 +190,13 @@ mod tests {
         let zeros = [0u8; 64];
         let midstate = compute_midstate(&zeros);
 
-        // Known midstate for 64 zero bytes
-        // This is the SHA-256 of 64 zero bytes (with padding)
+        // Known midstate for 64 zero bytes (single unpadded SHA-256 block compression)
         assert_ne!(midstate.state[0], 0);
+        // Must NOT match finalized padded SHA-256 of 64 zero bytes
+        assert_ne!(
+            midstate.state[0], 0xf5a5fd42,
+            "Midstate must be raw 64-byte compression without padding"
+        );
     }
 
     #[test]
@@ -190,6 +207,7 @@ mod tests {
 
         let tail = HeaderTail::new(ntime, nbits, nonce);
 
+        assert_eq!(tail.merkle_tail(), [0u8; 4]);
         assert_eq!(tail.ntime(), ntime);
         assert_eq!(tail.nbits(), nbits);
         assert_eq!(tail.nonce(), nonce);
@@ -202,5 +220,23 @@ mod tests {
         // Other fields unchanged
         assert_eq!(tail2.ntime(), ntime);
         assert_eq!(tail2.nbits(), nbits);
+    }
+
+    #[test]
+    fn test_header_tail_from_parts() {
+        let merkle_tail = [0x4b, 0x1e, 0x5e, 0x4a];
+        let ntime = 0x495fab29;
+        let nbits = 0x1d00ffff;
+        let nonce = 2083236893;
+
+        let tail = HeaderTail::from_parts(merkle_tail, ntime, nbits, nonce);
+        assert_eq!(&tail.bytes[0..4], &merkle_tail);
+        assert_eq!(&tail.bytes[4..8], &ntime.to_le_bytes());
+        assert_eq!(&tail.bytes[8..12], &nbits.to_le_bytes());
+        assert_eq!(&tail.bytes[12..16], &nonce.to_le_bytes());
+        assert_eq!(tail.merkle_tail(), merkle_tail);
+        assert_eq!(tail.ntime(), ntime);
+        assert_eq!(tail.nbits(), nbits);
+        assert_eq!(tail.nonce(), nonce);
     }
 }
