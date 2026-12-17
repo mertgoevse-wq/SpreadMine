@@ -17,6 +17,7 @@ path = "src/main.rs"
 spreadmine-engine = { path = "../engine" }
 spreadmine-stratum = { path = "../stratum" }
 spreadmine-optimization = { path = "../optimization" }
+spreadmine-device = { path = "../device" }
 tokio = { workspace = true }
 bitcoin = { workspace = true }
 anyhow = { workspace = true }

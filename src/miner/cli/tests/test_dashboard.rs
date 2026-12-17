@@ -1,4 +1,6 @@
-use spreadmine_cli::dashboard::{format_difficulty, format_hashrate, format_uptime, DashboardState, ThreadMetric};
+use spreadmine_cli::dashboard::{
+    format_difficulty, format_hashrate, format_uptime, DashboardState, ThreadMetric,
+};
 
 #[test]
 fn test_format_hashrate() {
@@ -53,10 +55,207 @@ fn test_dashboard_render_contains_key_elements() {
     };
 
     let rendered = state.render_to_string();
-    assert!(rendered.contains("SpreadMine"), "Should contain SpreadMine title");
-    assert!(rendered.contains("1.25 MH/s"), "Should contain current hashrate");
+    assert!(
+        rendered.contains("SpreadMine"),
+        "Should contain SpreadMine title"
+    );
+    assert!(
+        rendered.contains("1.25 MH/s"),
+        "Should contain current hashrate"
+    );
     assert!(rendered.contains("job_test_42"), "Should contain job id");
-    assert!(rendered.contains("AVX2 + SHA-NI"), "Should contain CPU tier");
-    assert!(rendered.contains("ONLINE"), "Should indicate stratum connected status");
-    assert!(rendered.contains("Shares: 12"), "Should contain accepted shares count");
+    assert!(
+        rendered.contains("AVX2 + SHA-NI"),
+        "Should contain CPU tier"
+    );
+    assert!(
+        rendered.contains("ONLINE"),
+        "Should indicate stratum connected status"
+    );
+    assert!(
+        rendered.contains("Shares: 12"),
+        "Should contain accepted shares count"
+    );
+}
+
+#[test]
+fn test_dashboard_render_with_esp32_telemetry() {
+    use spreadmine_device::{DeviceTelemetry, DualEsp32Snapshot, NerdMinerStats, WorkerRole};
+
+    let worker_a = DeviceTelemetry {
+        role: WorkerRole::WorkerA,
+        port_name: "COM5".to_string(),
+        mac_address: "98:C3:77:46:10:60".to_string(),
+        connected: true,
+        stats: NerdMinerStats {
+            shares: 12,
+            khashes: 1840,
+            hashrate_khs: 55.40,
+            temperature: Some(42.5),
+            total_mhashes: 1840,
+            time_mining: "01:23:45".to_string(),
+            ..Default::default()
+        },
+        last_seen_secs: 1,
+    };
+
+    let worker_b = DeviceTelemetry {
+        role: WorkerRole::WorkerB,
+        port_name: "COM6".to_string(),
+        mac_address: "98:C3:77:45:B3:C0".to_string(),
+        connected: true,
+        stats: NerdMinerStats {
+            shares: 8,
+            khashes: 1220,
+            hashrate_khs: 56.10,
+            temperature: Some(41.8),
+            total_mhashes: 1220,
+            time_mining: "00:54:12".to_string(),
+            ..Default::default()
+        },
+        last_seen_secs: 2,
+    };
+
+    let snapshot = DualEsp32Snapshot {
+        worker_a: Some(worker_a),
+        worker_b: Some(worker_b),
+        combined_hashrate_khs: 111.50,
+        total_shares: 20,
+        total_khashes: 3060,
+        any_connected: true,
+        both_connected: true,
+    };
+
+    let state = DashboardState {
+        esp32_snapshot: Some(snapshot),
+        ..Default::default()
+    };
+
+    let rendered = state.render_to_string();
+    assert!(
+        rendered.contains("ESP32-C3 Hardware Accelerators"),
+        "Should contain ESP32 section"
+    );
+    assert!(
+        rendered.contains("Worker A (COM5)"),
+        "Should contain Worker A info"
+    );
+    assert!(
+        rendered.contains("Worker B (COM6)"),
+        "Should contain Worker B info"
+    );
+    assert!(
+        rendered.contains("55.40 kH/s"),
+        "Should contain Worker A hashrate"
+    );
+    assert!(
+        rendered.contains("56.10 kH/s"),
+        "Should contain Worker B hashrate"
+    );
+    assert!(
+        rendered.contains("111.50 kH/s"),
+        "Should contain combined hashrate"
+    );
+    assert!(
+        rendered.contains("42.5°C"),
+        "Should contain Worker A temperature"
+    );
+    assert!(
+        rendered.contains("NerdMiner v2"),
+        "Should indicate NerdMiner firmware"
+    );
+}
+
+#[test]
+fn test_view_mode_and_mining_mode_toggle() {
+    use spreadmine_cli::dashboard::{MiningMode, ViewMode};
+
+    let mut state = DashboardState::default();
+    assert_eq!(state.view_mode, ViewMode::Simple);
+    assert_eq!(state.mining_mode, MiningMode::Pool);
+
+    state.toggle_view_mode();
+    assert_eq!(state.view_mode, ViewMode::Professional);
+
+    state.toggle_view_mode();
+    assert_eq!(state.view_mode, ViewMode::Simple);
+
+    state.toggle_mining_mode();
+    assert_eq!(state.mining_mode, MiningMode::Solo);
+
+    state.toggle_mining_mode();
+    assert_eq!(state.mining_mode, MiningMode::Pool);
+}
+
+#[test]
+fn test_simple_view_rendering() {
+    use spreadmine_cli::dashboard::{MiningMode, ViewMode};
+
+    let state = DashboardState {
+        view_mode: ViewMode::Simple,
+        mining_mode: MiningMode::Pool,
+        wallet_address: "1PU8iDBeUtcd88M7gMuKyyXRF4Y28whd69".to_string(),
+        current_hashrate: 1_250_000.0,
+        shares_accepted: 42,
+        stratum_connected: true,
+        ..Default::default()
+    };
+
+    let rendered = state.render_to_string();
+    // Simple view checks: easy German terms, wallet address, status
+    assert!(
+        rendered.contains("EINFACHE ANSICHT"),
+        "Should indicate Simple View in header"
+    );
+    assert!(
+        rendered.contains("1PU8iDBeUtcd88M7gMuKyyXRF4Y28whd69"),
+        "Should display Bitcoin wallet address"
+    );
+    assert!(
+        rendered.contains("POOL-MINING"),
+        "Should display current mining mode"
+    );
+    assert!(rendered.contains("1.25 MH/s"), "Should show total hashrate");
+    assert!(rendered.contains("42"), "Should show accepted shares");
+    assert!(
+        rendered.contains("[V]"),
+        "Should show view toggle shortcut hint"
+    );
+    assert!(
+        rendered.contains("[M]"),
+        "Should show mining mode shortcut hint"
+    );
+}
+
+#[test]
+fn test_professional_view_rendering() {
+    use spreadmine_cli::dashboard::{MiningMode, ViewMode};
+
+    let state = DashboardState {
+        view_mode: ViewMode::Professional,
+        mining_mode: MiningMode::Solo,
+        wallet_address: "1PU8iDBeUtcd88M7gMuKyyXRF4Y28whd69".to_string(),
+        current_hashrate: 2_500_000.0,
+        cpu_tier: "Intel SHA-NI",
+        target_difficulty: 1.0,
+        best_difficulty: 1337.0,
+        ..Default::default()
+    };
+
+    let rendered = state.render_to_string();
+    // Professional view checks: technical metrics
+    assert!(
+        rendered.contains("PROFI-ANSICHT"),
+        "Should indicate Professional View in header"
+    );
+    assert!(
+        rendered.contains("SOLO-MINING (Lotterie)"),
+        "Should display Solo Mining mode"
+    );
+    assert!(rendered.contains("Intel SHA-NI"), "Should display CPU tier");
+    assert!(rendered.contains("1.34k"), "Should format best difficulty");
+    assert!(
+        rendered.contains("Block-Chance"),
+        "Should display solo block chance metric"
+    );
 }
