@@ -54,6 +54,19 @@ cargo test
 cargo bench
 ```
 
+## Repository-Inhalt
+
+Neben dem Rust-Workspace gehören zum Projekt:
+
+- `miners/esp32/` – Stratum-Probe-Skript (`stratum_probe.py`), Tests und Proof-Logs der ESP32-Worker
+- `miners/xmrig/` – XMRig-6.26.0-Release für Windows (x64)
+- `scripts/setup-references.ps1` / `scripts/setup-references.sh` – klont die 22 Referenz-Repos nach `../references` auf den dokumentierten Commit
+
+Nicht im Repo (absichtlich ignoriert):
+
+- `target/` (Build-Ausgabe) und `Cargo.lock` (wird beim ersten `cargo build` neu erzeugt)
+- `firmware_backup/` – ESP32-Firmware-Dumps, die nur auf dem Ursprungsrechner liegen
+
 ## License
 
 MIT
